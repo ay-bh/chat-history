@@ -523,10 +523,26 @@ fn is_grok_launcher(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n == "grok" || n.starts_with("grok-"))
-        || executable_on_path("grok")
-            .and_then(|p| p.canonicalize().ok())
-            .as_ref()
-            == Some(&target)
+        || executable_on_path("grok").is_some_and(|grok| same_file(&grok, &target))
+}
+
+/// Whether two paths name one file. On Unix this compares device and inode,
+/// so a hard link counts as well as a symbolic link.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {

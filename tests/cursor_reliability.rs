@@ -894,35 +894,72 @@ fn an_unreadable_cursor_database_does_not_freeze_an_agent_transcript() {
     );
 }
 
+/// Writes an executable script from a child process. A file this test process
+/// held open for writing could be inherited by a sibling test's fork, and
+/// executing it while that child still held it would fail with ETXTBSY.
+#[cfg(unix)]
+fn write_executable(path: &Path, script: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+fn resume_with_path(tmp: &TempDir, bin: &Path) -> Command {
+    let mut cmd = command(tmp);
+    cmd.env("PATH", bin).args(["resume", ID]);
+    cmd
+}
+
 #[cfg(unix)]
 #[test]
 fn cursor_resume_avoids_the_grok_agent_alias() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
     let tmp = TempDir::new().unwrap();
     cli_store(&tmp, true);
     let bin = tmp.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let grok = bin.join("grok-macos-aarch64");
-    fs::write(&grok, "#!/bin/sh\necho WRONG-GROK\nexit 42\n").unwrap();
-    fs::set_permissions(&grok, fs::Permissions::from_mode(0o755)).unwrap();
-    symlink(&grok, bin.join("agent")).unwrap();
-    let resume = || {
-        let mut cmd = command(&tmp);
-        cmd.env("PATH", &bin).args(["resume", ID]);
-        cmd
-    };
-    resume()
+    write_executable(&grok, "#!/bin/sh\necho WRONG-GROK\nexit 42\n");
+    std::os::unix::fs::symlink(&grok, bin.join("agent")).unwrap();
+    resume_with_path(&tmp, &bin)
         .assert()
         .code(1)
         .stderr(predicate::str::contains("Cursor Agent CLI"))
         .stdout(predicate::str::contains("WRONG-GROK").not());
-    let cursor = bin.join("cursor-agent");
-    fs::write(&cursor, "#!/bin/sh\necho \"CURSOR $*\"\n").unwrap();
-    fs::set_permissions(&cursor, fs::Permissions::from_mode(0o755)).unwrap();
-    resume()
+    write_executable(&bin.join("cursor-agent"), "#!/bin/sh\necho \"CURSOR $*\"\n");
+    resume_with_path(&tmp, &bin)
         .assert()
         .success()
         .stdout(predicate::str::contains(format!(
             "CURSOR --resume {ID} --workspace"
         )));
+}
+
+#[cfg(unix)]
+#[test]
+fn cursor_resume_avoids_an_agent_hard_linked_to_grok() {
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    // The link keeps its own name and canonical path; only the inode matches.
+    write_executable(&bin.join("grok"), "#!/bin/sh\necho WRONG-GROK\nexit 42\n");
+    fs::hard_link(bin.join("grok"), bin.join("agent")).unwrap();
+    resume_with_path(&tmp, &bin)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("Cursor Agent CLI"))
+        .stdout(predicate::str::contains("WRONG-GROK").not());
 }
