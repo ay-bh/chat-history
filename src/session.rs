@@ -405,7 +405,7 @@ pub fn copy_session_to_dir(session: &Session, target_dir: &Path) -> std::io::Res
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResumeAction {
     Exec {
-        bin: String,
+        bin: std::ffi::OsString,
         args: Vec<String>,
         workdir: Option<PathBuf>,
     },
@@ -437,36 +437,32 @@ pub fn resume_command(session: &Session) -> Option<ResumeAction> {
             // Only chats the Agent CLI itself stored can be resumed, and only
             // from their own workspace; anything else would start a blank chat.
             let cwd = crate::cursor_cli::resume_workspace(session)?;
-            let mut args = Vec::new();
-            let (bin, print_only): (String, bool) = if executable_on_path("cursor-agent").is_some()
-            {
-                ("cursor-agent".into(), false)
-            } else if executable_on_path("agent").is_some_and(|p| !is_grok_launcher(&p)) {
-                ("agent".into(), false)
-            } else if executable_on_path("cursor").is_some() {
-                args.push("agent".into());
-                ("cursor".into(), true)
-            } else {
-                ("cursor-agent".into(), false)
-            };
-            args.push("--resume".into());
-            args.push(session.id.clone());
-            args.push("--workspace".into());
-            args.push(cwd.to_string_lossy().into_owned());
-            if print_only {
-                let cmdline = std::iter::once(bin.as_str())
-                    .chain(args.iter().map(String::as_str))
-                    .map(shell_quote)
+            let bin = executables_on_path("cursor-agent")
+                .next()
+                .or_else(|| executables_on_path("agent").find(|path| !is_grok_launcher(path)));
+            let args = vec![
+                "--resume".into(),
+                session.id.clone(),
+                "--workspace".into(),
+                cwd.to_string_lossy().into_owned(),
+            ];
+            if bin.is_none() && executables_on_path("cursor").next().is_some() {
+                let quoted = args
+                    .iter()
+                    .map(|s| shell_quote(s))
                     .collect::<Vec<_>>()
                     .join(" ");
-                Some(ResumeAction::Print { cmdline })
-            } else {
-                Some(ResumeAction::Exec {
-                    bin,
-                    args,
-                    workdir: Some(cwd),
-                })
+                return Some(ResumeAction::Print {
+                    cmdline: format!("cursor agent {quoted}"),
+                });
             }
+            Some(ResumeAction::Exec {
+                bin: bin
+                    .map(PathBuf::into_os_string)
+                    .unwrap_or_else(|| "cursor-agent".into()),
+                args,
+                workdir: Some(cwd),
+            })
         }
         _ => None,
     }
@@ -497,11 +493,14 @@ pub(crate) fn existing_absolute_dir(project: &str) -> Option<PathBuf> {
     (dir.is_absolute() && dir.is_dir()).then_some(dir)
 }
 
-fn executable_on_path(name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(name))
-        .find(|p| p.metadata().is_ok_and(|m| m.is_file() && is_executable(&m)))
+fn executables_on_path(name: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    let dirs: Vec<_> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    dirs.into_iter()
+        // Resume changes cwd. Resolve relative PATH entries before that happens.
+        .filter_map(move |dir| std::path::absolute(dir.join(name)).ok())
+        .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && is_executable(&m)))
 }
 
 #[cfg(unix)]
@@ -523,7 +522,7 @@ fn is_grok_launcher(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n == "grok" || n.starts_with("grok-"))
-        || executable_on_path("grok").is_some_and(|grok| same_file(&grok, &target))
+        || executables_on_path("grok").any(|grok| same_file(&grok, &target))
 }
 
 /// Whether two paths name one file. On Unix this compares device and inode,

@@ -836,7 +836,7 @@ fn main() {
                     "Could not launch cursor-agent. Put the Cursor Agent CLI on PATH to resume this Cursor session."
                 );
             } else {
-                eprintln!("Failed to exec {bin}: {err}");
+                eprintln!("Failed to exec {}: {err}", bin.to_string_lossy());
             }
             std::process::exit(1);
         }

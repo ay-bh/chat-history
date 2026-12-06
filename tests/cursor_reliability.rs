@@ -963,3 +963,30 @@ fn cursor_resume_avoids_an_agent_hard_linked_to_grok() {
         .stderr(predicate::str::contains("Cursor Agent CLI"))
         .stdout(predicate::str::contains("WRONG-GROK").not());
 }
+
+#[cfg(unix)]
+#[test]
+fn resume_runs_the_legacy_agent_after_a_grok_alias_on_path() {
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let launch_dir = tmp.path().join("launch");
+    for name in ["first", "second"] {
+        fs::create_dir_all(launch_dir.join(name)).unwrap();
+    }
+    let grok = launch_dir.join("first/grok");
+    write_executable(&grok, "#!/bin/sh\nexit 42\n");
+    fs::hard_link(&grok, launch_dir.join("first/agent")).unwrap();
+    write_executable(
+        &launch_dir.join("second/agent"),
+        "#!/bin/sh\necho \"LEGACY $*\"\n",
+    );
+    command(&tmp)
+        .current_dir(launch_dir)
+        .env("PATH", "first:second")
+        .args(["resume", ID])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "LEGACY --resume {ID} --workspace"
+        )));
+}
