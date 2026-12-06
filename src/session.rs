@@ -415,7 +415,7 @@ pub enum ResumeAction {
 }
 
 /// Resolve binary, args, and working directory once for this invocation.
-/// Cursor Agent: `agent`, then `cursor-agent`, never exec `cursor agent`
+/// Prefer the named Cursor CLI. Never exec `cursor agent`
 /// (that launcher can download the CLI as a side effect).
 pub fn resume_command(session: &Session) -> Option<ResumeAction> {
     match session.source.as_str() {
@@ -438,15 +438,16 @@ pub fn resume_command(session: &Session) -> Option<ResumeAction> {
             // from their own workspace; anything else would start a blank chat.
             let cwd = crate::cursor_cli::resume_workspace(session)?;
             let mut args = Vec::new();
-            let (bin, print_only): (String, bool) = if command_on_path("agent") {
-                ("agent".into(), false)
-            } else if command_on_path("cursor-agent") {
+            let (bin, print_only): (String, bool) = if executable_on_path("cursor-agent").is_some()
+            {
                 ("cursor-agent".into(), false)
-            } else if command_on_path("cursor") {
+            } else if executable_on_path("agent").is_some_and(|p| !is_grok_launcher(&p)) {
+                ("agent".into(), false)
+            } else if executable_on_path("cursor").is_some() {
                 args.push("agent".into());
                 ("cursor".into(), true)
             } else {
-                ("agent".into(), false)
+                ("cursor-agent".into(), false)
             };
             args.push("--resume".into());
             args.push(session.id.clone());
@@ -496,14 +497,36 @@ pub(crate) fn existing_absolute_dir(project: &str) -> Option<PathBuf> {
     (dir.is_absolute() && dir.is_dir()).then_some(dir)
 }
 
-fn command_on_path(name: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
+fn executable_on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(name))
+        .find(|p| p.metadata().is_ok_and(|m| m.is_file() && is_executable(&m)))
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &fs::Metadata) -> bool {
+    true
+}
+
+fn is_grok_launcher(path: &Path) -> bool {
+    let Ok(target) = path.canonicalize() else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| {
-        let p = dir.join(name);
-        p.is_file()
-    })
+    target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "grok" || n.starts_with("grok-"))
+        || executable_on_path("grok")
+            .and_then(|p| p.canonicalize().ok())
+            .as_ref()
+            == Some(&target)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {

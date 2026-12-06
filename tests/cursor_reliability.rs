@@ -893,3 +893,36 @@ fn an_unreadable_cursor_database_does_not_freeze_an_agent_transcript() {
         "quiet transcript re-parsed"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cursor_resume_avoids_the_grok_agent_alias() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let grok = bin.join("grok-macos-aarch64");
+    fs::write(&grok, "#!/bin/sh\necho WRONG-GROK\nexit 42\n").unwrap();
+    fs::set_permissions(&grok, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&grok, bin.join("agent")).unwrap();
+    let resume = || {
+        let mut cmd = command(&tmp);
+        cmd.env("PATH", &bin).args(["resume", ID]);
+        cmd
+    };
+    resume()
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("Cursor Agent CLI"))
+        .stdout(predicate::str::contains("WRONG-GROK").not());
+    let cursor = bin.join("cursor-agent");
+    fs::write(&cursor, "#!/bin/sh\necho \"CURSOR $*\"\n").unwrap();
+    fs::set_permissions(&cursor, fs::Permissions::from_mode(0o755)).unwrap();
+    resume()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "CURSOR --resume {ID} --workspace"
+        )));
+}

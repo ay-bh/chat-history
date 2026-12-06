@@ -828,7 +828,16 @@ fn main() {
                 cmd.current_dir(dir);
             }
             let err = cmd.exec();
-            eprintln!("Failed to exec {bin}: {err}");
+            if session.source.starts_with("cursor")
+                && bin == "cursor-agent"
+                && err.kind() == std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "Could not launch cursor-agent. Put the Cursor Agent CLI on PATH to resume this Cursor session."
+                );
+            } else {
+                eprintln!("Failed to exec {bin}: {err}");
+            }
             std::process::exit(1);
         }
         Some(Commands::Find { session_id }) => {
