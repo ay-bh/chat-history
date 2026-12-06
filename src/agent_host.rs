@@ -2,8 +2,7 @@
 use crate::catalog;
 use crate::cursor_ide::open_ro;
 use crate::parser::{
-    clean_first_prompt, error_lines, indexable_user_text, is_contextual_user_fragment,
-    is_history_command, tool_output_text,
+    STRIP_TAGS, error_lines, is_contextual_user_fragment, is_history_command, tool_output_text,
 };
 use crate::session::{Message, Session, Source, iso_date, ms_to_iso, user_home};
 use chrono::{FixedOffset, NaiveDateTime, SecondsFormat, Utc};
@@ -15,6 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const SOURCE: &str = Source::GrokDesktop.as_str();
+/// Invalidates both cached summaries and indexed messages when decoding changes.
+pub(crate) const PROMPT_VERSION: &str = "desktop-prompts-v3";
 
 fn grok_home() -> Option<PathBuf> {
     std::env::var_os("GROK_HOME")
@@ -107,19 +108,17 @@ pub(crate) fn native_sessions() -> Vec<Session> {
                 file: db.to_str()?.to_owned(),
                 ..Session::default()
             };
-            if let Some((count, first)) =
-                catalog::read(SOURCE, "prompt-summary-v2", &db, true, || {
-                    let mut count = 0u64;
-                    let mut first = String::new();
-                    visit_messages(&session, |m| {
-                        count += 1;
-                        if first.is_empty() && m.role == "user" {
-                            first = clean_first_prompt(&m.content).chars().take(300).collect();
-                        }
-                    })?;
-                    Some((count, first))
-                })
-            {
+            if let Some((count, first)) = catalog::read(SOURCE, PROMPT_VERSION, &db, true, || {
+                let mut count = 0u64;
+                let mut first = String::new();
+                visit_messages(&session, |m| {
+                    count += 1;
+                    if first.is_empty() && m.role == "user" {
+                        first = m.content.chars().take(300).collect();
+                    }
+                })?;
+                Some((count, first))
+            }) {
                 session.messages = count;
                 session.first_prompt = first;
             }
@@ -134,30 +133,6 @@ pub(crate) fn read_messages(session: &Session) -> Option<Vec<Message>> {
     let mut messages = Vec::new();
     visit_messages(session, |m| messages.push(m))?;
     Some(messages)
-}
-
-/// The session's prompt entries in order, read in one statement. A missing or
-/// non-JSON entry fails the whole read, so callers retry it later.
-fn prompt_entries(db: &Path) -> Option<Vec<Value>> {
-    let conn = open_ro(db)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT b.value FROM cursorDiskKV p
-         LEFT JOIN cursorDiskKV b ON b.key = 'agentKv:blob:' || lower(hex(p.value))
-         WHERE p.key >= 'agentHost:prompt:' AND p.key < 'agentHost:prompt;'
-         ORDER BY p.key",
-        )
-        .ok()?;
-    let mut rows = stmt.query([]).ok()?;
-    let mut entries = Vec::new();
-    while let Some(row) = rows.next().ok()? {
-        let bytes = match row.get_ref(0).ok()? {
-            ValueRef::Blob(b) | ValueRef::Text(b) => b,
-            _ => return None,
-        };
-        entries.push(serde_json::from_slice(bytes).ok()?);
-    }
-    Some(entries)
 }
 
 /// An entry's string content, or its `text` parts joined.
@@ -176,18 +151,69 @@ fn text_of(entry: &Value) -> String {
         .join("\n")
 }
 
-/// The desktop harness wraps what the person typed in `<user_query>`.
-fn is_typed(text: &str) -> bool {
-    text.contains("<user_query>")
-}
-
-/// The `<timestamp>` block the desktop harness adds to the entry that opens a
-/// turn: its body and the text around it.
-fn timestamp_block(text: &str) -> Option<(&str, String)> {
-    let open = text.find("<timestamp>")?;
-    let body_start = open + "<timestamp>".len();
-    let (body, rest) = text[body_start..].split_once("</timestamp>")?;
-    Some((body, format!("{}{rest}", &text[..open])))
+/// Consume only the desktop envelope. Once we reach a human query, its
+/// markup is data. A stamped notification can open an assistant turn too.
+fn user_text<'a>(raw: &'a str, time: &mut String) -> Option<&'a str> {
+    let mut rest = raw.trim();
+    let mut stamp = None;
+    let mut mcp_listing = false;
+    while let Some((header, after)) = rest.strip_prefix('<').and_then(|s| s.split_once('>')) {
+        let tag = header.split_ascii_whitespace().next().unwrap_or_default();
+        if tag == "user_query" {
+            if let Some((query, tail)) = after.rsplit_once("</user_query>") {
+                let trailing_stamp = tail
+                    .trim()
+                    .strip_prefix("<timestamp>")
+                    .and_then(|s| s.strip_suffix("</timestamp>"))
+                    .and_then(turn_time);
+                *time = stamp.or(trailing_stamp).unwrap_or_default();
+                return Some(query.trim());
+            }
+            break;
+        }
+        let is_mcp_listing = matches!(
+            tag,
+            "mcp_file_system" | "mcp_meta_tools" | "mcp_server_catalog"
+        );
+        if !is_mcp_listing
+            && !STRIP_TAGS.contains(&tag)
+            && !matches!(
+                tag,
+                "timestamp"
+                    | "system_notification"
+                    | "conversation_summary"
+                    | "attached_files"
+                    | "image_files"
+                    | "uploaded_documents"
+                    | "cursor_commands"
+                    | "available_subagent_types"
+            )
+        {
+            break;
+        }
+        let Some((body, tail)) = after.split_once(&format!("</{tag}>")) else {
+            break;
+        };
+        if tag == "timestamp" {
+            stamp = Some(turn_time(body).unwrap_or_default());
+        }
+        mcp_listing |= is_mcp_listing;
+        rest = tail.trim_start();
+    }
+    if rest.is_empty()
+        || is_contextual_user_fragment(rest)
+        || mcp_listing
+        || rest.starts_with("Your conversation was summarized due to context constraints.")
+        || rest.starts_with("[Previous conversation summary]:")
+    {
+        if let Some(stamp) = stamp {
+            *time = stamp;
+        }
+        return None;
+    }
+    // Every accepted human message opens a turn, including plain-text ones.
+    *time = stamp.unwrap_or_default();
+    Some(rest)
 }
 
 /// The start of a turn, in UTC, from a stamp such as
@@ -199,7 +225,17 @@ fn turn_time(stamp: &str) -> Option<String> {
         None => 0,
         Some(sign @ (b'+' | b'-')) => {
             let (hours, minutes) = zone[1..].split_once(':').unwrap_or((&zone[1..], "0"));
-            let seconds = hours.parse::<i32>().ok()? * 3600 + minutes.parse::<i32>().ok()? * 60;
+            if !hours.bytes().all(|b| b.is_ascii_digit())
+                || !minutes.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let hours = hours.parse::<u8>().ok()?;
+            let minutes = minutes.parse::<u8>().ok()?;
+            if hours >= 24 || minutes >= 60 {
+                return None;
+            }
+            let seconds = i32::from(hours) * 3600 + i32::from(minutes) * 60;
             if *sign == b'-' { -seconds } else { seconds }
         }
         Some(_) => return None,
@@ -216,19 +252,25 @@ fn turn_time(stamp: &str) -> Option<String> {
 }
 
 fn visit_messages(session: &Session, mut visit: impl FnMut(Message)) -> Option<()> {
-    let entries = prompt_entries(Path::new(&session.file))?;
-    // User-role entries without a typed query are context the harness
-    // injected: rules, MCP tool listings, notifications, compaction summaries.
-    // A session with no typed query at all keeps them, so a harness that stops
-    // wrapping queries still shows what the person wrote.
-    let skip_injected = entries
-        .iter()
-        .any(|e| e["role"] == "user" && is_typed(&text_of(e)));
-    // Messages carry the time of the turn they belong to. A typed query
-    // without a stamp starts a turn whose time is unknown.
+    let conn = open_ro(Path::new(&session.file))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT b.value FROM cursorDiskKV p
+         LEFT JOIN cursorDiskKV b ON b.key = 'agentKv:blob:' || lower(hex(p.value))
+         WHERE p.key >= 'agentHost:prompt:' AND p.key < 'agentHost:prompt;'
+         ORDER BY p.key",
+        )
+        .ok()?;
+    let mut rows = stmt.query([]).ok()?;
     let mut time = String::new();
     let mut history_calls = HashSet::new();
-    for entry in &entries {
+    // One SQLite read snapshot; decoded blobs can be dropped after each row.
+    while let Some(row) = rows.next().ok()? {
+        let bytes = match row.get_ref(0).ok()? {
+            ValueRef::Blob(b) | ValueRef::Text(b) => b,
+            _ => return None,
+        };
+        let entry: Value = serde_json::from_slice(bytes).ok()?;
         let role = entry["role"].as_str()?;
         if !matches!(role, "user" | "assistant" | "tool") {
             continue;
@@ -238,25 +280,11 @@ fn visit_messages(session: &Session, mut visit: impl FnMut(Message)) -> Option<(
         let mut files = Vec::new();
         let mut history_output = false;
         let content = if role == "user" {
-            let raw = text_of(entry);
-            let typed = is_typed(&raw);
-            let (stamp, rest) = timestamp_block(&raw)
-                .map_or((None, raw.clone()), |(stamp, rest)| {
-                    (turn_time(stamp), rest)
-                });
-            match stamp {
-                Some(stamp) => time = stamp,
-                None if typed => time.clear(),
-                None => {}
-            }
-            if skip_injected && !typed {
+            let raw = text_of(&entry);
+            let Some(text) = user_text(&raw, &mut time) else {
                 continue;
-            }
-            let content = indexable_user_text(&rest);
-            if is_contextual_user_fragment(&content) {
-                continue;
-            }
-            content
+            };
+            text.to_owned()
         } else {
             let content = &entry["content"];
             if let Some(s) = content.as_str() {
@@ -375,16 +403,13 @@ mod tests {
             "Sunday, Dec 6, 2026, 1:11 PM",
             "Sunday, Dec 6, 2026, 1:11 PM (AEDT)",
             "Sunday, Dec 6, 2026, 1:11 PM (UTC+x)",
+            "Sunday, Dec 6, 2026, 1:11 PM (UTC+24)",
+            "Sunday, Dec 6, 2026, 1:11 PM (UTC+1:60)",
+            "Sunday, Dec 6, 2026, 1:11 PM (UTC-999999999)",
+            "Sunday, Dec 6, 2026, 1:11 PM (UTC+1:-5)",
             "Monday, Dec 6, 2026, 1:11 PM (UTC+11)",
         ] {
             assert_eq!(turn_time(stamp), None, "{stamp}");
         }
-    }
-
-    #[test]
-    fn timestamp_block_is_removed_wherever_it_sits() {
-        let (stamp, rest) = timestamp_block("a <timestamp> T </timestamp>b").unwrap();
-        assert_eq!((stamp, rest.as_str()), (" T ", "a b"));
-        assert!(timestamp_block("<timestamp>unclosed").is_none());
     }
 }

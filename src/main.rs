@@ -690,6 +690,7 @@ fn main() {
             chat_history::parser::keep_whole_tool_output();
             let messages = transcript_messages(session);
             let opts = display::ViewOptions {
+                verbatim_user_text: session.source == "grok-desktop",
                 around,
                 context,
                 grep,

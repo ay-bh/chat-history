@@ -491,3 +491,82 @@ fn a_chat_with_no_typed_query_keeps_its_user_text() {
             .contains("plain shearwater request")
     );
 }
+
+#[test]
+fn mixed_user_turns_keep_their_text_and_only_their_own_time() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    let conn = session(&grok, ID, "host-native");
+    let stamp = "<timestamp>Sunday, Dec 6, 2026, 1:11 PM (UTC+11)</timestamp>";
+    let xml = "Explain <timestamp>publication date</timestamp> and <rules>author rules</rules>.";
+    for (n, (role, text)) in [
+        ("user", format!("{stamp}first plain question")),
+        ("assistant", "first answer".into()),
+        ("user", "second plain question".into()),
+        ("assistant", "second answer".into()),
+        ("user", format!("<user_query>{xml}</user_query>")),
+        (
+            "user",
+            format!(
+                "<attached_files>fixture</attached_files>{stamp}<user_query>{xml}</user_query>"
+            ),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        prompt(&conn, n as u8, json!({"role":role,"content":text}));
+    }
+    let v = json_output(home, &grok, &["view", ID, "--json"]);
+    let messages = v["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 6);
+    let expected = [
+        ("first plain question", "2026-12-06T02:11:00Z"),
+        ("first answer", "2026-12-06T02:11:00Z"),
+        ("second plain question", ""),
+        ("second answer", ""),
+        (xml, ""),
+        (xml, "2026-12-06T02:11:00Z"),
+    ];
+    for (message, (body, time)) in messages.iter().zip(expected) {
+        assert_eq!(message["content"], body);
+        assert_eq!(message["timestamp"], time);
+    }
+    command(home, &grok)
+        .args(["export", ID])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(xml).count(2));
+    command(home, &grok)
+        .args(["view", ID, "--plain", "--grep", "author rules"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(xml).count(2));
+}
+
+#[test]
+fn mcp_context_alone_is_neither_shown_nor_searchable() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    let conn = session(&grok, ID, "host-native");
+    prompt(
+        &conn,
+        0,
+        json!({"role":"user","content":"<mcp_file_system>contextcanary</mcp_file_system>\nAvailable tools for this workspace."}),
+    );
+    prompt(
+        &conn,
+        1,
+        json!({"role":"user","content":"<system_notification source=\"goal\">contextcanary</system_notification>"}),
+    );
+    prompt(
+        &conn,
+        2,
+        json!({"role":"user","content":"<hooks_context description=\"from hooks\">contextcanary</hooks_context>"}),
+    );
+    let v = json_output(home, &grok, &["view", ID, "--json"]);
+    assert_eq!(v["message_count"], 0);
+    assert!(search_ids(home, &grok, "contextcanary", &[]).is_empty());
+}

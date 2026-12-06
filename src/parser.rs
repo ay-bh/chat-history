@@ -10,7 +10,7 @@ static CLEAN_ATTACHED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<attached_files>.*?</attached_files>").unwrap());
 static CLEAN_MULTI_NL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 
-static STRIP_TAGS: &[&str] = &[
+pub(crate) static STRIP_TAGS: &[&str] = &[
     "open_and_recently_viewed_files",
     "user_info",
     "system_reminder",

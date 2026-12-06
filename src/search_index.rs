@@ -603,7 +603,12 @@ fn fingerprint(
     let source = if ide {
         None
     } else {
-        Some(crate::catalog::fingerprint(path, sqlite)?)
+        let stamp = crate::catalog::fingerprint(path, sqlite)?;
+        Some(if session.source == "grok-desktop" {
+            format!("{}:{stamp}", crate::agent_host::PROMPT_VERSION)
+        } else {
+            stamp
+        })
     };
     let cursor = if ide || (session.source == "cursor" && !session.is_cursor_store_only()) {
         let db = if ide {

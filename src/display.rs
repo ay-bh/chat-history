@@ -809,7 +809,7 @@ pub fn print_transcript(
                 c!("reset")
             );
         }
-        let text = tty(&opts.clip(&view_text(msg)));
+        let text = tty(&opts.clip(&view_text(msg, opts.verbatim_user_text)));
         for line in text.lines() {
             println!("  {line}");
         }
@@ -830,7 +830,7 @@ pub fn print_view_json(messages: &[Message], session: &Session, opts: &ViewOptio
         })
         .map(|ordinal| {
             let msg = &messages[ordinal];
-            let text = view_text(msg);
+            let text = view_text(msg, opts.verbatim_user_text);
             let content = opts.clip(&text);
             serde_json::json!({
                 "ordinal": ordinal,
@@ -869,7 +869,7 @@ pub fn print_plain_for_source(messages: &[Message], opts: &ViewOptions, source: 
             "assistant" if source == "claude" => "Claude",
             _ => "Assistant",
         };
-        let text = tty(&opts.clip(&view_text(msg)));
+        let text = tty(&opts.clip(&view_text(msg, opts.verbatim_user_text)));
         if opts.numbered() {
             // A numbered view accounts for every ordinal: `…` alone marks
             // skipped messages, so an empty one is shown, not dropped.
@@ -895,8 +895,8 @@ fn empty_stub(msg: &Message) -> String {
 }
 
 /// The text `view` shows for a message (and `--grep` matches against).
-fn view_text(msg: &Message) -> String {
-    if msg.role == "user" {
+fn view_text(msg: &Message, verbatim_user_text: bool) -> String {
+    if msg.role == "user" && !verbatim_user_text {
         clean_prompt(&msg.content)
     } else {
         msg.content.clone()
@@ -908,6 +908,8 @@ fn view_text(msg: &Message) -> String {
 /// bounded slice around a hit instead of piping the whole transcript.
 #[derive(Default)]
 pub struct ViewOptions {
+    /// The source reader already removed the harness envelope.
+    pub verbatim_user_text: bool,
     pub around: Option<usize>,
     /// Messages on each side; defaults to 2 for --around and 0 for --grep.
     pub context: Option<usize>,
@@ -1035,7 +1037,7 @@ impl ViewOptions {
         };
         self.selected(messages)
             .into_iter()
-            .filter(|&i| pattern.is_match(&view_text(&messages[i])))
+            .filter(|&i| pattern.is_match(&view_text(&messages[i], self.verbatim_user_text)))
             .collect()
     }
 
@@ -1128,11 +1130,7 @@ pub fn export_transcript(messages: &[Message], session: &Session, out_path: Opti
     lines.push(format!("- **Session ID:** {}\n\n---\n", session.id));
     for msg in messages {
         let role = role_style(&msg.role).1;
-        let text = if msg.role == "user" {
-            clean_prompt(&msg.content)
-        } else {
-            msg.content.clone()
-        };
+        let text = view_text(msg, session.source == "grok-desktop");
         lines.push(format!("## {role}\n\n{text}\n"));
     }
     let content = lines.join("\n");
