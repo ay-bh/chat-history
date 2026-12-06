@@ -11,7 +11,8 @@ const ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
 fn command(tmp: &TempDir) -> Command {
     let mut cmd = Command::cargo_bin("chat-history").unwrap();
-    cmd.env("HOME", tmp.path())
+    cmd.env_remove("GROK_HOME")
+        .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path().join("claude"))
         .env("CODEX_HOME", tmp.path().join("codex"))
         .env("CURSOR_USER_DIR", tmp.path().join("cursor-user"))

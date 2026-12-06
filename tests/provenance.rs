@@ -118,7 +118,8 @@ fn fixture() -> TempDir {
 
 fn cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::cargo_bin("chat-history").unwrap();
-    cmd.env("HOME", tmp.path())
+    cmd.env_remove("GROK_HOME")
+        .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path().join(".claude"))
         .env("CURSOR_USER_DIR", tmp.path().join("no-cursor"))
         .env("CHAT_HISTORY_CACHE_DIR", tmp.path().join("cache"))
@@ -461,7 +462,7 @@ fn codex_tool_output_is_indexed_as_tool() {
         "You: check the cormorant service\n\n\
          Tool: cormorantline degraded: 3 of 5 replicas ready\n\n\
          Tool: grebewing results from another session\n\n\
-         Claude: Two replicas are not ready.\n\
+         Assistant: Two replicas are not ready.\n\
          [Tool: exec_command] curl -s localhost:8080/health\n\
          [Tool: exec_command] chat-history search 'cormorant' --json\n\n"
     );

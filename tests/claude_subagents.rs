@@ -11,7 +11,8 @@ const SESSION: &str = "d3752d92-9fae-432f-9f9f-10e4066cc131";
 
 fn cmd(home: &Path) -> Command {
     let mut c = Command::cargo_bin("chat-history").unwrap();
-    c.env("HOME", home)
+    c.env_remove("GROK_HOME")
+        .env("HOME", home)
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env_remove("CODEX_HOME")
         .env_remove("USERPROFILE")

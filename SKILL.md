@@ -1,11 +1,11 @@
 ---
 name: history
-description: Search, inspect, and export Claude Code, Cursor, and Codex conversation history. Use when the user asks about past conversations, wants to find a previous session, needs to search chat history, wants a summary of what they worked on, or asks to resume a session. Also use when the user says "what did I work on", "find that conversation where I...", "show me my recent sessions", or "search my history for...".
+description: Search, inspect, and export Claude Code, Cursor, Codex, and Grok Build desktop conversation history. Use when the user asks about past conversations, wants to find a previous session, needs to search chat history, wants a summary of what they worked on, or asks to resume a session. Also use when the user says "what did I work on", "find that conversation where I...", "show me my recent sessions", or "search my history for...".
 ---
 
 # chat-history
 
-Search, inspect, and export Claude Code, Cursor, and Codex conversation history. The short alias `ch` works identically. If the command is not found: `cargo install chat-history`.
+Search, inspect, and export Claude Code, Cursor, Codex, and Grok Build desktop conversation history. The short alias `ch` works identically. If the command is not found: `cargo install chat-history`.
 
 ## When to use
 
@@ -35,7 +35,7 @@ Search, inspect, and export Claude Code, Cursor, and Codex conversation history.
 
 - Results are ranked by lexical relevance (BM25 by default), not intent. `--json` scores are not confidence values or comparable across queries. Use the order only to shortlist; decide from excerpts and `inspect`.
 - BM25 groups matches by conversation: `--limit` counts conversations, the excerpt follows the strongest matching passage, and `(also #a #b)` names up to two more matching messages — read them with `view --around` before inspecting the session (`--json` includes their excerpts under `additional_matches`). Use `--group-by message` if individual matching messages are needed; `--scope similar` defaults to message rows.
-- Search leaves out the conversation you are running in (Claude Code, Codex and Cursor's agent tell it which one), since it would match its own query. Searching for its full UUID still finds it.
+- Search leaves out the conversation you are running in (Claude Code, Codex, Cursor's agent and the Grok Build desktop agent tell it which one), since it would match its own query. Searching for its full UUID still finds it.
 - Tool output (`role: tool`) ranks below conversation text with the same words; chat-history's own output is never indexed.
 - When candidates are close, `inspect` them together (`inspect a b c --brief`) before picking — don't answer from the top score alone, and don't loop over ids in the shell.
 
@@ -47,6 +47,7 @@ Search, inspect, and export Claude Code, Cursor, and Codex conversation history.
 - Cursor message timestamps may be unavailable. `search --timeframe` excludes unknown message times and untimed first-prompt previews. Titles use session activity times. Use session `--from` / `--to` filters for activity-date questions. File modification times are not message timestamps.
 - A stderr line starting `Note:` about the cache directory not being writable means the sandbox blocked `~/.chat-history`; results are still complete and later searches stay fast. Mention it only if the user asks why; the README section "Running inside agent sandboxes" has the one-line setting per tool.
 - Don't dump raw JSON or full transcripts at the user — summarize, cite the session ID and date (or title + directory for `cursor-ide`).
+- Use `--source grok-desktop` for native Agents Window chats. Cite their ID and title. `resume` prints the workspace and title for reopening the chat. Use the Cursor sources for legacy copies of migrated chats.
 - `cursor-ide` rows (and `--json` items with `"also_ide": true`) resume only when the Agent CLI has a `~/.cursor/chats` store for the id; otherwise `resume` prints a sidebar hint instead of launching the Agent CLI. Run `resume` and follow its output rather than assuming.
 - Some Cursor sessions have thin metadata (`(no summary)`, `duration: 0min`, raw first-message titles). If `inspect` is thin, fall back to `chat-history view <id> --plain --tail 6` (or `--grep`) rather than the whole transcript.
 - Don't pipe `view` through `grep -A40 | head` or `sed -n 'A,Bp'`: use `--around`, `--grep`, `--head`/`--tail` (with `--grep` these count matches, each kept whole with its context) and `--max-chars`. Messages are numbered `[#N]` in those modes (`-n` numbers a full view); `[-K chars] …` / `… [+K chars]` mark cut text, `…` on its own line marks skipped messages.
@@ -58,7 +59,7 @@ Search, inspect, and export Claude Code, Cursor, and Codex conversation history.
 chat-history                                      # newest first; short IDs on every row (-v for full IDs + paths)
 chat-history --from yesterday --to yesterday -s   # a specific day, grouped
 chat-history --from "3 days ago"                  # natural-language dates
-chat-history --source claude                      # claude | cursor | cursor-agent | cursor-ide | codex
+chat-history --source claude                      # claude | cursor | cursor-agent | cursor-ide | codex | grok-desktop
 chat-history -L                                   # current workspace only
 chat-history --branch feature-xyz -k "auth" -v    # branch / keyword filters
 

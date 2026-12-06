@@ -24,6 +24,7 @@ macro_rules! c {
                 "magenta" => "\x1b[35m",
                 "blue" => "\x1b[34m",
                 "red" => "\x1b[31m",
+                "bg_green" => "\x1b[42m",
                 "bg_blue" => "\x1b[44m",
                 "bg_magenta" => "\x1b[45m",
                 "bg_cyan" => "\x1b[46m",
@@ -40,23 +41,26 @@ macro_rules! c {
 /// agent-transcripts jsonl with the same composer id; prefer the IDE label,
 /// since that's the UI the user used.
 fn src_label(source: &str, also_ide: bool) -> &'static str {
-    match source {
-        "claude" => "claude",
-        "codex" => "codex",
-        "cursor-ide" => "cursor-ide",
-        "cursor" if also_ide => "cursor-ide",
-        _ => "cursor-agent",
+    use session::Source;
+    match Source::stored(source) {
+        Some(Source::Cursor) if also_ide => "cursor-ide",
+        Some(Source::Cursor) => "cursor-agent",
+        Some(other) => other.as_str(),
+        None => "unknown",
     }
 }
 
 fn src_tag(source: &str, also_ide: bool) -> String {
+    use session::Source;
     let label = src_label(source, also_ide);
-    let color = match source {
-        "claude" => "bg_cyan",
-        "codex" => "bg_magenta",
-        "cursor-ide" => "bg_yellow",
-        "cursor" if also_ide => "bg_yellow",
-        _ => "bg_blue",
+    let color = match Source::stored(source) {
+        Some(Source::Claude) => "bg_cyan",
+        Some(Source::Codex) => "bg_magenta",
+        Some(Source::CursorIde) => "bg_yellow",
+        Some(Source::Cursor) if also_ide => "bg_yellow",
+        Some(Source::Cursor) => "bg_blue",
+        Some(Source::GrokDesktop) => "bg_green",
+        None => "dim",
     };
     format!("{}{} {:<12} {}", c!(color), c!("bold"), label, c!("reset"))
 }
@@ -93,7 +97,7 @@ fn abbreviate_home_with(path: &str, home: Option<&str>) -> String {
     path.to_string()
 }
 
-fn tty(s: &str) -> String {
+pub fn tty(s: &str) -> String {
     strip_terminal_controls(s)
 }
 
@@ -849,6 +853,10 @@ pub fn print_view_json(messages: &[Message], session: &Session, opts: &ViewOptio
 }
 
 pub fn print_plain(messages: &[Message], opts: &ViewOptions) {
+    print_plain_for_source(messages, opts, "");
+}
+
+pub fn print_plain_for_source(messages: &[Message], opts: &ViewOptions, source: &str) {
     for slot in opts.slots(messages) {
         let Slot::Message(ordinal) = slot else {
             println!("…\n");
@@ -858,7 +866,8 @@ pub fn print_plain(messages: &[Message], opts: &ViewOptions) {
         let role = match msg.role.as_str() {
             "user" => "You",
             "tool" => "Tool",
-            _ => "Claude",
+            "assistant" if source == "claude" => "Claude",
+            _ => "Assistant",
         };
         let text = tty(&opts.clip(&view_text(msg)));
         if opts.numbered() {

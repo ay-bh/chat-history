@@ -104,7 +104,8 @@ fn fixture() -> TempDir {
 
 fn cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::cargo_bin("chat-history").unwrap();
-    cmd.env("HOME", tmp.path())
+    cmd.env_remove("GROK_HOME")
+        .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path().join(".claude"))
         .env("CURSOR_USER_DIR", tmp.path().join("no-cursor"))
         .env("CHAT_HISTORY_CACHE_DIR", tmp.path().join("cache"))

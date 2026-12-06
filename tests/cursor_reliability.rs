@@ -8,7 +8,8 @@ const ID: &str = "fedc1234-0000-4000-8000-000000000001";
 
 fn command(tmp: &TempDir) -> Command {
     let mut cmd = Command::cargo_bin("chat-history").unwrap();
-    cmd.env("HOME", tmp.path())
+    cmd.env_remove("GROK_HOME")
+        .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path().join("claude"))
         .env("CODEX_HOME", tmp.path().join("codex"))
         .env("CURSOR_USER_DIR", tmp.path().join("cursor-user"))
@@ -100,6 +101,7 @@ fn resume_keeps_the_resolved_workspace_when_stores_change() {
             "resume_keeps_the_resolved_workspace_when_stores_change",
         ])
         .env(CHILD, tmp.path())
+        .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env("PATH", "")
         .assert()

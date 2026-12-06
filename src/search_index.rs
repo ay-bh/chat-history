@@ -596,7 +596,7 @@ fn fingerprint(
     refresh: bool,
 ) -> Option<Fingerprint> {
     let path = Path::new(&session.file);
-    let sqlite = session.file.ends_with(".db") || session.file.ends_with(".vscdb");
+    let sqlite = session.sqlite_backed();
     let ide = session.source == "cursor-ide";
     // SQLite conversation bytes, rather than the entire file's mtime, are the
     // authoritative dependency for IDE rows. Files retain conservative stats.
@@ -689,7 +689,7 @@ fn fingerprint(
 /// The transcript, or for IDE rows the shared database, was modified inside
 /// the racy window.
 fn still_written(session: &Session) -> bool {
-    let sqlite = session.file.ends_with(".db") || session.file.ends_with(".vscdb");
+    let sqlite = session.sqlite_backed();
     crate::catalog::recently_written(Path::new(&session.file), sqlite)
 }
 
@@ -1472,7 +1472,7 @@ fn append_tail(
 /// cleanly from start to end; SQLite-backed sources cannot be checked this way
 /// and are retried.
 fn empty_parse_is_durable(session: &Session) -> bool {
-    let sqlite = session.file.ends_with(".db") || session.file.ends_with(".vscdb");
+    let sqlite = session.sqlite_backed();
     !sqlite
         && session.source != "cursor-ide"
         && fs::File::open(&session.file)

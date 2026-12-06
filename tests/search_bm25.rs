@@ -844,7 +844,8 @@ fn persistent_index_refreshes_edits_metadata_deletions_and_rebuilds() {
 
 fn command(tmp: &TempDir) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::cargo_bin("chat-history").unwrap();
-    cmd.env("HOME", tmp.path())
+    cmd.env_remove("GROK_HOME")
+        .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env(
             "CHAT_HISTORY_FALLBACK_ROOT",
