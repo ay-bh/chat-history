@@ -118,12 +118,12 @@ fn cli_store_with(tmp: &TempDir, hash: &str, meta: serde_json::Value) -> std::pa
 
 /// A fake `agent` on PATH so resume can exec without launching Cursor.
 fn agent_shim(tmp: &TempDir) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let bin = tmp.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let shim = bin.join("agent");
-    fs::write(&shim, "#!/bin/sh\nprintf 'SHIM workspace: %s\\n' \"$4\"\n").unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(
+        &bin.join("agent"),
+        "#!/bin/sh\nprintf 'SHIM workspace: %s\\n' \"$4\"\n",
+    );
     format!("{}:/usr/bin:/bin", bin.display())
 }
 
@@ -608,7 +608,6 @@ fn native_cursor_timestamps_enable_timeframe_search() {
 #[cfg(unix)]
 #[test]
 fn resume_arguments_cwd_and_fallback_note_use_the_same_workspace() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new().unwrap();
     let original = cli_store(&tmp, true);
     let alternate = alternate_cli_store(&tmp, &original);
@@ -625,9 +624,10 @@ fn resume_arguments_cwd_and_fallback_note_use_the_same_workspace() {
         .success();
     let bin = tmp.path().join("bin");
     fs::create_dir(&bin).unwrap();
-    let shim = bin.join("agent");
-    fs::write(&shim, "#!/bin/sh\nprintf 'SHIM workspace: %s\\n' \"$4\"\nprintf 'SHIM cwd: %s\\n' \"$(pwd -P)\"\n").unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(
+        &bin.join("agent"),
+        "#!/bin/sh\nprintf 'SHIM workspace: %s\\n' \"$4\"\nprintf 'SHIM cwd: %s\\n' \"$(pwd -P)\"\n",
+    );
     for fallback in [false, true] {
         if fallback {
             fs::remove_file(original.join("store.db")).unwrap();
