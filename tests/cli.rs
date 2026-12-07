@@ -2617,7 +2617,7 @@ fn cursor_transcript_with_cli_store_resumes_in_its_workspace() {
         "#!/bin/sh\necho \"SHIM agent $*\"\necho \"SHIM cwd $(pwd -P)\"\n",
     );
     cmd.env("NO_COLOR", "1")
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("PATH", &bin)
         .args(["resume", "dddd2222"])
         .assert()
         .success()

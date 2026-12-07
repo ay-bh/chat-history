@@ -828,12 +828,12 @@ fn main() {
                 cmd.current_dir(dir);
             }
             let err = cmd.exec();
-            if session.source.starts_with("cursor")
-                && bin == "cursor-agent"
-                && err.kind() == std::io::ErrorKind::NotFound
-            {
+            // `bin` is a resolved path when an agent was found on PATH, and
+            // `cursor-agent` when none was.
+            if session.source.starts_with("cursor") && err.kind() == std::io::ErrorKind::NotFound {
                 eprintln!(
-                    "Could not launch cursor-agent. Put the Cursor Agent CLI on PATH to resume this Cursor session."
+                    "Could not launch {} ({err}). Put the Cursor Agent CLI on PATH to resume this Cursor session.",
+                    bin.to_string_lossy()
                 );
             } else {
                 eprintln!("Failed to exec {}: {err}", bin.to_string_lossy());

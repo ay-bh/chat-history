@@ -500,17 +500,24 @@ fn executables_on_path(name: &str) -> impl Iterator<Item = PathBuf> + '_ {
     dirs.into_iter()
         // Resume changes cwd. Resolve relative PATH entries before that happens.
         .filter_map(move |dir| std::path::absolute(dir.join(name)).ok())
-        .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && is_executable(&m)))
+        .filter(|p| p.metadata().is_ok_and(|m| m.is_file()) && is_executable(p))
 }
 
+/// Whether this process may execute the file. Mode bits alone are not
+/// enough: a file whose owner lacks the execute bit is not executable by its
+/// owner, even when the group and others have it.
 #[cfg(unix)]
-fn is_executable(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o111 != 0
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
 }
 
 #[cfg(not(unix))]
-fn is_executable(_: &fs::Metadata) -> bool {
+fn is_executable(_: &Path) -> bool {
     true
 }
 

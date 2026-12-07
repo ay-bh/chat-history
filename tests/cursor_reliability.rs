@@ -124,7 +124,7 @@ fn agent_shim(tmp: &TempDir) -> String {
         &bin.join("agent"),
         "#!/bin/sh\nprintf 'SHIM workspace: %s\\n' \"$4\"\n",
     );
-    format!("{}:/usr/bin:/bin", bin.display())
+    bin.display().to_string()
 }
 
 #[test]
@@ -639,7 +639,7 @@ fn resume_arguments_cwd_and_fallback_note_use_the_same_workspace() {
         };
         let output = command(&tmp)
             .args(["resume", ID])
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("PATH", &bin)
             .assert()
             .success()
             .stdout(predicate::str::contains(format!(
@@ -989,4 +989,52 @@ fn resume_runs_the_legacy_agent_after_a_grok_alias_on_path() {
         .stdout(predicate::str::contains(format!(
             "LEGACY --resume {ID} --workspace"
         )));
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_skips_a_cursor_agent_its_owner_cannot_run() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root may run a file with any execute bit set.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+    for dir in [&first, &second] {
+        fs::create_dir(dir).unwrap();
+    }
+    let blocked = first.join("cursor-agent");
+    write_executable(&blocked, "#!/bin/sh\necho BLOCKED\n");
+    // Group and others may execute it; its owner, this process, may not.
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o655)).unwrap();
+    write_executable(
+        &second.join("cursor-agent"),
+        "#!/bin/sh\necho \"RUNNABLE $*\"\n",
+    );
+    command(&tmp)
+        .env("PATH", std::env::join_paths([&first, &second]).unwrap())
+        .args(["resume", ID])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("RUNNABLE --resume {ID}")));
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_explains_a_resolved_cursor_agent_that_fails_to_launch() {
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    // A missing interpreter makes exec report NotFound for a file that exists,
+    // as when an upgrade removes the CLI between lookup and launch.
+    write_executable(&bin.join("cursor-agent"), "#!/nonexistent/interpreter\n");
+    command(&tmp)
+        .env("PATH", &bin)
+        .args(["resume", ID])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("Cursor Agent CLI on PATH"));
 }
