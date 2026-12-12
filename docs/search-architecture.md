@@ -124,6 +124,8 @@ at once. The calling conversation is always in this state, because its harness
 appends the search command to it just before running it, so a search never
 re-parses the conversation it runs in.
 
+**Grok Build desktop.** Each native session has its own SQLite database. Its fingerprint includes the main file, WAL and rollback journal. The extractor streams the ordered pointer-to-blob join in one SQLite snapshot. The listing retains the message count and first prompt while each decoded blob is released. A missing or unreadable blob makes the read retryable and preserves previously indexed messages. Session metadata provides the listing dates. The prompts carry no per-message time field, but the entry that opens a turn starts with a `<timestamp>` such as `Sunday, Dec 6, 2026, 1:11 PM (UTC+11)`; every message in that turn takes that time, in UTC, and any accepted human query without one starts an untimed turn. On this Mac's migrated corpus 1,992 of 2,776 typed queries had one. The reader classifies each user-role entry independently. It strips recognized harness context and preserves wrapped queries and plain human turns. A desktop-specific decoder version invalidates summaries and search rows when these rules change. Imported copies are skipped during daemon discovery while the existing Cursor readers provide their legacy history.
+
 **Cursor's shared database.** Each conversation depends on a BLAKE3 digest of
 its raw bubble, composer-data and composer-header rows, read in one SQLite
 snapshot. Indexed range and point queries stream those values without
@@ -256,7 +258,8 @@ shown, so they favour the old ranking.
 
 **The calling session.** Search drops the session named by
 `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or `CURSOR_CONVERSATION_ID` (Cursor
-covers `cursor` and `cursor-ide` rows) before ranking, unless the query is a
+covers `cursor`, `cursor-ide` and `grok-desktop` rows, since the Grok Build
+desktop agent host still exports it) before ranking, unless the query is a
 UUID. It contains the question being asked and ranked first in 21 of 31 Claude
 and 81 of 129 Cursor cases; excluding it raised MRR from 0.287 to 0.398.
 

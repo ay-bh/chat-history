@@ -74,6 +74,48 @@ fn transcript_lines(path: &Path) -> Option<TranscriptLines<BufReader<fs::File>>>
     )))
 }
 
+/// Persisted provider names are part of the catalog and search index keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Source {
+    Claude,
+    Codex,
+    #[value(alias = "cursor-agent")]
+    Cursor,
+    CursorIde,
+    GrokDesktop,
+}
+
+impl Source {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::CursorIde => "cursor-ide",
+            Self::GrokDesktop => "grok-desktop",
+        }
+    }
+
+    /// The provider whose environment variable names a session of this
+    /// source in [`calling_sessions`]. Grok Build desktop's agent host still
+    /// exports `CURSOR_CONVERSATION_ID`, set to the session id.
+    pub fn calling_provider(self) -> &'static str {
+        match self {
+            Self::Cursor | Self::CursorIde | Self::GrokDesktop => "cursor",
+            other => other.as_str(),
+        }
+    }
+
+    pub(crate) fn stored(name: &str) -> Option<Self> {
+        use clap::ValueEnum;
+        Self::value_variants()
+            .iter()
+            .copied()
+            .find(|s| s.as_str() == name)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Session {
     pub source: String,
@@ -93,6 +135,25 @@ pub struct Session {
 }
 
 impl Session {
+    /// See [`Source::calling_provider`].
+    pub fn calling_provider(&self) -> Option<&'static str> {
+        Source::stored(&self.source).map(Source::calling_provider)
+    }
+
+    pub fn is_cursor(&self) -> bool {
+        matches!(
+            Source::stored(&self.source),
+            Some(Source::Cursor | Source::CursorIde)
+        )
+    }
+
+    pub(crate) fn sqlite_backed(&self) -> bool {
+        matches!(
+            Path::new(&self.file).extension().and_then(|e| e.to_str()),
+            Some("db" | "vscdb" | "sqlite")
+        )
+    }
+
     /// A CLI chat whose metadata is available, but whose transcript is not.
     pub fn is_cursor_store_only(&self) -> bool {
         self.source == "cursor"
@@ -1525,7 +1586,10 @@ pub fn load_sessions(source: Option<&str>) -> Vec<Session> {
     let src = normalize_source_filter(source);
     let sources: Vec<&str> = match src.as_deref() {
         Some(s) => vec![s],
-        None => vec!["claude", "cursor", "cursor-ide", "codex"],
+        None => <Source as clap::ValueEnum>::value_variants()
+            .iter()
+            .map(|s| s.as_str())
+            .collect(),
     };
     let sessions = crate::catalog::with_catalog(&sources, || load_selected_sources(src.as_deref()));
     record_short_ids(&sessions);
@@ -1593,6 +1657,9 @@ fn load_selected_sources(source: Option<&str>) -> Vec<Session> {
     }
     if load_all || src.as_deref() == Some("codex") {
         all.extend(load_codex_sessions());
+    }
+    if load_all || src.as_deref() == Some("grok-desktop") {
+        all.extend(crate::agent_host::native_sessions());
     }
     all
 }
@@ -2530,11 +2597,11 @@ fn parse_session_inner(
 /// transcript or database could not be read. Unlike those, this tells a read
 /// failure apart from a transcript that holds no messages.
 pub fn read_session_messages(session: &Session, recover_timestamps: bool) -> Option<Vec<Message>> {
-    match session.source.as_str() {
-        "claude" => try_parse_claude_jsonl(&session.file, false).map(|(m, _)| m),
-        "codex" => try_parse_codex_jsonl(&session.file),
-        "cursor-ide" => crate::cursor_ide::try_parse_cursor_ide(session),
-        "cursor" => {
+    match Source::stored(&session.source)? {
+        Source::Claude => try_parse_claude_jsonl(&session.file, false).map(|(m, _)| m),
+        Source::Codex => try_parse_codex_jsonl(&session.file),
+        Source::CursorIde => crate::cursor_ide::try_parse_cursor_ide(session),
+        Source::Cursor => {
             let mut messages = if session.is_cursor_store_only() {
                 Vec::new()
             } else if session.file.ends_with(".txt") {
@@ -2547,15 +2614,14 @@ pub fn read_session_messages(session: &Session, recover_timestamps: bool) -> Opt
             }
             Some(messages)
         }
-        _ if session.file.ends_with(".jsonl") => try_parse_cursor_jsonl(&session.file),
-        _ => try_parse_cursor_txt(&session.file),
+        Source::GrokDesktop => crate::agent_host::read_messages(session),
     }
 }
 
 /// The sessions this process runs inside, as the agent running it reports
 /// them to the commands it runs: Claude Code exports `CLAUDE_CODE_SESSION_ID`,
 /// Codex `CODEX_THREAD_ID` and Cursor's agent `CURSOR_CONVERSATION_ID`.
-/// Pairs of (source prefix, id); `cursor` covers `cursor-ide` rows too.
+/// Pairs of (provider, id); match rows with [`Source::calling_provider`].
 pub fn calling_sessions() -> Vec<(&'static str, String)> {
     [
         ("claude", "CLAUDE_CODE_SESSION_ID"),

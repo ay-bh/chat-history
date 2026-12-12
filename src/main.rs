@@ -1,8 +1,8 @@
 use chat_history::dates::parse_human_date;
 use chat_history::search_index::{self, SearchRequest};
 use chat_history::session::{
-    self, ResumeAction, SessionLookup, filter_sessions, load_sessions, lookup_session,
-    parse_session, session_copies,
+    self, ResumeAction, SessionLookup, Source, filter_sessions, load_sessions, lookup_session,
+    session_copies,
 };
 use chat_history::skill_install::{self, ensure_skills, install_skill};
 use chat_history::{display, inspect, scoring, search};
@@ -33,13 +33,13 @@ fn cli_timeframe(value: &str) -> Result<String, String> {
 #[derive(Parser)]
 #[command(
     name = "chat-history",
-    about = "Search Claude Code + Cursor + Codex conversation history",
-    long_about = "Search Claude Code + Cursor + Codex conversation history.\n\n\
+    about = "Search Claude Code + Cursor + Codex + Grok Build desktop conversation history",
+    long_about = "Search Claude Code + Cursor + Codex + Grok Build desktop conversation history.\n\n\
         With no command, lists sessions newest first; every row shows a short\n\
         session ID usable with inspect/view/export/find. resume works for\n\
         claude, codex and Cursor Agent CLI chats (ids with a store under\n\
         ~/.cursor/chats); other Cursor rows print how to open the chat in\n\
-        the Cursor sidebar instead.",
+        the Cursor sidebar. Grok Build desktop rows point to the Agents Window.",
     version,
     after_help = "EXAMPLES:\n  \
         chat-history                                    list sessions, newest first\n  \
@@ -68,10 +68,10 @@ struct Cli {
     #[arg(
         long,
         global = true,
-        value_parser = ["claude", "cursor", "cursor-agent", "cursor-ide", "codex"],
-        help = "Filter by source"
+        value_enum,
+        help = "Filter by source (cursor-agent is an alias for cursor)"
     )]
-    source: Option<String>,
+    source: Option<Source>,
 
     #[arg(long, global = true, help = "Filter by project path substring")]
     project: Option<String>,
@@ -326,6 +326,17 @@ fn parse_date_arg(val: &Option<String>) -> Option<chrono::NaiveDate> {
     })
 }
 
+fn transcript_messages(session: &session::Session) -> Vec<session::Message> {
+    session::read_session_messages(session, false).unwrap_or_else(|| {
+        eprintln!(
+            "Could not read the transcript for {} from {}.",
+            display::tty(&session.id),
+            display::tty(&session.file)
+        );
+        std::process::exit(1)
+    })
+}
+
 /// The session a transcript-reading command (inspect, view, export) works
 /// on: by id, or with `--last` the newest readable one. Exits with an
 /// explanation when only Cursor CLI metadata exists for it.
@@ -490,16 +501,14 @@ fn main() {
     let mut sessions = if id_lookup || bm25_search {
         load_sessions(None)
     } else {
-        load_sessions(cli.source.as_deref())
+        load_sessions(cli.source.map(Source::as_str))
     };
     // Stable collection statistics and freshness across project/source filters.
     let search_corpus = bm25_search.then(|| sessions.clone());
     if !cli.sidechains {
         sessions.retain(|s| !s.is_sidechain);
     }
-    let source_filter = if bm25_search
-        && session::normalize_source_filter(cli.source.as_deref()).as_deref() == Some("cursor")
-    {
+    let source_filter = if bm25_search && cli.source == Some(Source::Cursor) {
         // Canonical discovery can replace a CLI metadata-only row with readable
         // IDE bubbles. Preserve CLI membership independently of representation.
         let agent_ids: std::collections::HashSet<String> = load_sessions(Some("cursor"))
@@ -512,7 +521,7 @@ fn main() {
         });
         None
     } else {
-        cli.source.as_deref()
+        cli.source.map(Source::as_str)
     };
     let from_d = parse_date_arg(&cli.from_date);
     let to_d = parse_date_arg(&cli.to_date);
@@ -561,7 +570,7 @@ fn main() {
                 // Every page of a Codex thread is part of the calling conversation.
                 pre.retain(|s| {
                     !calling.iter().any(|(source, id)| {
-                        s.source.starts_with(source)
+                        s.calling_provider() == Some(*source)
                             && (s.id.eq_ignore_ascii_case(id)
                                 || session::thread_id(s).eq_ignore_ascii_case(id))
                     })
@@ -679,7 +688,7 @@ fn main() {
         }) => {
             let session = transcript_or_exit(&sessions, &filtered, session_id.as_deref(), last);
             chat_history::parser::keep_whole_tool_output();
-            let (messages, _) = parse_session(session, false);
+            let messages = transcript_messages(session);
             let opts = display::ViewOptions {
                 around,
                 context,
@@ -695,7 +704,9 @@ fn main() {
                 std::process::exit(1);
             }
             if let Some(pattern) = &opts.grep
-                && opts.matches(&messages).is_empty()
+                && opts
+                    .matches_for_source(&messages, &session.source)
+                    .is_empty()
             {
                 eprintln!(
                     "No messages match {} in this transcript ({} messages).",
@@ -711,7 +722,7 @@ fn main() {
             if json_output {
                 display::print_view_json(&messages, session, &opts);
             } else if plain {
-                display::print_plain(&messages, &opts);
+                display::print_plain_for_source(&messages, &opts, &session.source);
             } else {
                 display::print_transcript(&messages, session, tools, &opts);
             }
@@ -719,7 +730,7 @@ fn main() {
         Some(Commands::Export { session_id, output }) => {
             let session = transcript_or_exit(&sessions, &filtered, Some(&session_id), false);
             chat_history::parser::keep_whole_tool_output();
-            let (messages, _) = parse_session(session, false);
+            let messages = transcript_messages(session);
             if !display::export_transcript(&messages, session, output.as_deref()) {
                 std::process::exit(1);
             }
@@ -727,6 +738,15 @@ fn main() {
         Some(Commands::Resume { session_id }) => {
             use session::ResumePlan;
             let session = resolve_session_or_exit(&sessions, &session_id);
+            if session.source == "grok-desktop" {
+                eprintln!(
+                    "Open the Agents Window in Grok Build to resume this chat.\nTitle: {}\nWorkspace: {}\nSession ID: {}",
+                    display::tty(&session.summary),
+                    display::tty(&session.project),
+                    display::tty(&session.id)
+                );
+                std::process::exit(1);
+            }
             // A CLI store wins even when the IDE also indexes the chat; the
             // sidebar hint is for chats no store can reopen.
             let (bin, args, workdir) = match ResumeAction::resolve(session) {
@@ -775,7 +795,7 @@ fn main() {
                     &session.summary
                 }
             );
-            if session.source.starts_with("cursor")
+            if session.is_cursor()
                 && let Some(dir) = &workdir
                 && !session.project.is_empty()
                 && !chat_history::cursor_cli::same_workspace(

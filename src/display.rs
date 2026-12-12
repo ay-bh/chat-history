@@ -24,6 +24,7 @@ macro_rules! c {
                 "magenta" => "\x1b[35m",
                 "blue" => "\x1b[34m",
                 "red" => "\x1b[31m",
+                "bg_green" => "\x1b[42m",
                 "bg_blue" => "\x1b[44m",
                 "bg_magenta" => "\x1b[45m",
                 "bg_cyan" => "\x1b[46m",
@@ -40,23 +41,26 @@ macro_rules! c {
 /// agent-transcripts jsonl with the same composer id; prefer the IDE label,
 /// since that's the UI the user used.
 fn src_label(source: &str, also_ide: bool) -> &'static str {
-    match source {
-        "claude" => "claude",
-        "codex" => "codex",
-        "cursor-ide" => "cursor-ide",
-        "cursor" if also_ide => "cursor-ide",
-        _ => "cursor-agent",
+    use session::Source;
+    match Source::stored(source) {
+        Some(Source::Cursor) if also_ide => "cursor-ide",
+        Some(Source::Cursor) => "cursor-agent",
+        Some(other) => other.as_str(),
+        None => "unknown",
     }
 }
 
 fn src_tag(source: &str, also_ide: bool) -> String {
+    use session::Source;
     let label = src_label(source, also_ide);
-    let color = match source {
-        "claude" => "bg_cyan",
-        "codex" => "bg_magenta",
-        "cursor-ide" => "bg_yellow",
-        "cursor" if also_ide => "bg_yellow",
-        _ => "bg_blue",
+    let color = match Source::stored(source) {
+        Some(Source::Claude) => "bg_cyan",
+        Some(Source::Codex) => "bg_magenta",
+        Some(Source::CursorIde) => "bg_yellow",
+        Some(Source::Cursor) if also_ide => "bg_yellow",
+        Some(Source::Cursor) => "bg_blue",
+        Some(Source::GrokDesktop) => "bg_green",
+        None => "dim",
     };
     format!("{}{} {:<12} {}", c!(color), c!("bold"), label, c!("reset"))
 }
@@ -93,7 +97,7 @@ fn abbreviate_home_with(path: &str, home: Option<&str>) -> String {
     path.to_string()
 }
 
-fn tty(s: &str) -> String {
+pub fn tty(s: &str) -> String {
     strip_terminal_controls(s)
 }
 
@@ -784,7 +788,7 @@ pub fn print_transcript(
         );
         return;
     }
-    for slot in opts.slots(messages) {
+    for slot in opts.slots_for_source(messages, &session.source) {
         let Slot::Message(ordinal) = slot else {
             println!("  {}…{}\n", c!("dim"), c!("reset"));
             continue;
@@ -805,7 +809,7 @@ pub fn print_transcript(
                 c!("reset")
             );
         }
-        let text = tty(&opts.clip(&view_text(msg)));
+        let text = tty(&opts.clip(&view_text(msg, &session.source)));
         for line in text.lines() {
             println!("  {line}");
         }
@@ -818,7 +822,7 @@ pub fn print_transcript(
 /// means messages were skipped. `truncated` marks content cut by --max-chars.
 pub fn print_view_json(messages: &[Message], session: &Session, opts: &ViewOptions) {
     let selected: Vec<serde_json::Value> = opts
-        .slots(messages)
+        .slots_for_source(messages, &session.source)
         .into_iter()
         .filter_map(|slot| match slot {
             Slot::Message(ordinal) => Some(ordinal),
@@ -826,7 +830,7 @@ pub fn print_view_json(messages: &[Message], session: &Session, opts: &ViewOptio
         })
         .map(|ordinal| {
             let msg = &messages[ordinal];
-            let text = view_text(msg);
+            let text = view_text(msg, &session.source);
             let content = opts.clip(&text);
             serde_json::json!({
                 "ordinal": ordinal,
@@ -849,7 +853,11 @@ pub fn print_view_json(messages: &[Message], session: &Session, opts: &ViewOptio
 }
 
 pub fn print_plain(messages: &[Message], opts: &ViewOptions) {
-    for slot in opts.slots(messages) {
+    print_plain_for_source(messages, opts, "claude");
+}
+
+pub fn print_plain_for_source(messages: &[Message], opts: &ViewOptions, source: &str) {
+    for slot in opts.slots_for_source(messages, source) {
         let Slot::Message(ordinal) = slot else {
             println!("…\n");
             continue;
@@ -858,9 +866,10 @@ pub fn print_plain(messages: &[Message], opts: &ViewOptions) {
         let role = match msg.role.as_str() {
             "user" => "You",
             "tool" => "Tool",
-            _ => "Claude",
+            "assistant" if source == "claude" => "Claude",
+            _ => "Assistant",
         };
-        let text = tty(&opts.clip(&view_text(msg)));
+        let text = tty(&opts.clip(&view_text(msg, source)));
         if opts.numbered() {
             // A numbered view accounts for every ordinal: `…` alone marks
             // skipped messages, so an empty one is shown, not dropped.
@@ -886,8 +895,9 @@ fn empty_stub(msg: &Message) -> String {
 }
 
 /// The text `view` shows for a message (and `--grep` matches against).
-fn view_text(msg: &Message) -> String {
-    if msg.role == "user" {
+fn view_text(msg: &Message, source: &str) -> String {
+    // The desktop reader has already removed the surrounding context.
+    if msg.role == "user" && source != "grok-desktop" {
         clean_prompt(&msg.content)
     } else {
         msg.content.clone()
@@ -949,6 +959,10 @@ impl ViewOptions {
     }
 
     pub fn slots(&self, messages: &[Message]) -> Vec<Slot> {
+        self.slots_for_source(messages, "")
+    }
+
+    fn slots_for_source(&self, messages: &[Message], source: &str) -> Vec<Slot> {
         let context = self
             .context
             .unwrap_or(if self.around.is_some() { 2 } else { 0 });
@@ -980,7 +994,7 @@ impl ViewOptions {
             picked
         } else if self.grep.is_some() {
             let mut matches: Vec<usize> = self
-                .matches(messages)
+                .matches_for_source(messages, source)
                 .into_iter()
                 .filter_map(|i| pool.binary_search(&i).ok())
                 .collect();
@@ -1021,12 +1035,17 @@ impl ViewOptions {
 
     /// Ordinals of the selected messages --grep matches.
     pub fn matches(&self, messages: &[Message]) -> Vec<usize> {
+        self.matches_for_source(messages, "")
+    }
+
+    /// Match the same source-specific text that view will print.
+    pub fn matches_for_source(&self, messages: &[Message], source: &str) -> Vec<usize> {
         let Some(pattern) = &self.grep else {
             return Vec::new();
         };
         self.selected(messages)
             .into_iter()
-            .filter(|&i| pattern.is_match(&view_text(&messages[i])))
+            .filter(|&i| pattern.is_match(&view_text(&messages[i], source)))
             .collect()
     }
 
@@ -1119,11 +1138,7 @@ pub fn export_transcript(messages: &[Message], session: &Session, out_path: Opti
     lines.push(format!("- **Session ID:** {}\n\n---\n", session.id));
     for msg in messages {
         let role = role_style(&msg.role).1;
-        let text = if msg.role == "user" {
-            clean_prompt(&msg.content)
-        } else {
-            msg.content.clone()
-        };
+        let text = view_text(msg, &session.source);
         lines.push(format!("## {role}\n\n{text}\n"));
     }
     let content = lines.join("\n");

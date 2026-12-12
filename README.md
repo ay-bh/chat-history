@@ -1,6 +1,6 @@
 # chat-history
 
-CLI for **agents** to search, inspect, and export **Claude Code**, **OpenAI Codex**, and **Cursor** conversation history.
+CLI for **agents** to search, inspect, and export **Claude Code**, **OpenAI Codex**, **Cursor**, and **Grok Build desktop** conversation history.
 
 Most usage is via an agent skill (`SKILL.md`) that tells Claude Code / Codex / Cursor when and how to call this tool — not interactive human browsing.
 
@@ -111,7 +111,7 @@ These filters apply to session listing, `search`, and `--last` selection. Explic
 
 ```bash
 # Listing / search / --last filters
-chat-history --source claude              # claude | codex | cursor | cursor-agent | cursor-ide
+chat-history --source claude              # claude | codex | cursor | cursor-agent | cursor-ide | grok-desktop
                                           # cursor = cursor-agent = transcripts + CLI metadata; cursor-ide = sidebar
 chat-history --project chat-history
 chat-history --branch feature-xyz
@@ -152,7 +152,7 @@ Human-readable results include an 8-char UUID prefix, longer when another sessio
 
 ### Interpreting output
 
-- Display tags: `claude` = Claude Code, `codex` = Codex, `cursor-agent` = Agent transcripts / CLI chats, `cursor-ide` = Cursor IDE sidebar
+- Display tags: `claude` = Claude Code, `codex` = Codex, `cursor-agent` = Agent transcripts / CLI chats, `cursor-ide` = Cursor IDE sidebar, `grok-desktop` = native Agents Window chat
 - Cursor IDE **Agent mode** writes SQLite **and** a jsonl with the same composer id. Search lists that pair **once** as `cursor-ide`. `--source cursor` / `cursor-agent` includes transcripts and CLI chat metadata; `--source cursor-ide` is SQLite.
 - Cursor rows marked `[metadata only]` support `find`, `resume`, and title search, but not `inspect`, `view`, `export`, or message search.
 - Header line: source, date, short id, score, `DIR:` spawn directory (`$HOME` shown as `~`)
@@ -174,7 +174,14 @@ Human-readable results include an 8-char UUID prefix, longer when another sessio
 | Cursor Agent | `~/.cursor/projects/*/agent-transcripts/` (`--source cursor`, alias `cursor-agent`) |
 | Cursor CLI metadata | `~/.cursor/chats/*/*/{meta.json,store.db}` (same source; discovers CLI-only sessions) |
 | Cursor IDE | `.../Cursor/User/globalStorage/state.vscdb` (`CURSOR_USER_DIR`; `--source cursor-ide`) |
+| Grok Build desktop | `$GROK_HOME/agent-host-daemon/sessions/<id>/{meta.json,session.sqlite}` (`--source grok-desktop`). An empty or unset `GROK_HOME` defaults to `~/.grok`. |
 | Cursor subagents | `.../agent-transcripts/*/subagents/*.jsonl` |
+
+The desktop reader covers chats created in the Grok Build Agents Window with `host-native` provenance. Search, view and export read the per-session SQLite database, including committed WAL records. Session dates come from the desktop metadata. Messages take the time of their turn from the minute-level `<timestamp>` the desktop adds to its prompt; turns without one are excluded from message-time searches. The reader preserves wrapped queries and plain human turns in the same chat, including markup typed by the user. It filters recognized desktop context such as rules, MCP tool lists, notifications and compaction summaries. `resume` prints the workspace and title for opening the chat in the Agents Window.
+
+If the desktop subagent registry exists but cannot be read, the CLI warns and hides all Grok desktop chats until it can identify the subagents again. Use `--sidechains` to include them explicitly.
+
+Use the Cursor sources for existing legacy copies of migrated chats. Desktop continuations of migrated chats and Grok terminal sessions are outside this first increment.
 
 Cursor Agent chats found in both transcript and IDE data are shown once as `cursor-ide`. Noise is filtered automatically. Transcripts are read to the end. The search index keeps the first 12 KiB and last 4 KiB of each tool output, marking the gap `[…]`; `view` and `export` show tool output whole.
 

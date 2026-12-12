@@ -10,7 +10,7 @@ static CLEAN_ATTACHED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<attached_files>.*?</attached_files>").unwrap());
 static CLEAN_MULTI_NL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 
-static STRIP_TAGS: &[&str] = &[
+pub(crate) static STRIP_TAGS: &[&str] = &[
     "open_and_recently_viewed_files",
     "user_info",
     "system_reminder",
@@ -844,27 +844,32 @@ pub fn indexable_user_text(text: &str) -> String {
     clean_prompt(text)
 }
 
+pub(crate) const CONTEXT_TAGS: &[&str] = &[
+    "environment_context",
+    "skill",
+    "user_shell_command",
+    "turn_aborted",
+    "subagent_notification",
+    "recommended_plugins",
+    "codex_internal_context",
+    "goal_context",
+    "user_instructions",
+    "permissions",
+];
+
+pub(crate) fn is_agents_md_instructions(text: &str) -> bool {
+    text.starts_with("# AGENTS.md instructions") && text.contains("</INSTRUCTIONS>")
+}
+
 pub fn is_contextual_user_fragment(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
         return false;
     }
-    if t.starts_with("# AGENTS.md instructions") && t.contains("</INSTRUCTIONS>") {
+    if is_agents_md_instructions(t) {
         return true;
     }
-    const TAGS: &[&str] = &[
-        "environment_context",
-        "skill",
-        "user_shell_command",
-        "turn_aborted",
-        "subagent_notification",
-        "recommended_plugins",
-        "codex_internal_context",
-        "goal_context",
-        "user_instructions",
-        "permissions",
-    ];
-    for tag in TAGS {
+    for tag in CONTEXT_TAGS {
         let open = format!("<{tag}");
         if t.starts_with(&open) {
             return true;
