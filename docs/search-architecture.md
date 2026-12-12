@@ -64,8 +64,12 @@ similarity calculation so the meaning of that option does not change.
 The index is `search-v4.db` under the cache directory, separate from the
 metadata cache. The first writer binds it to a hash of the provider roots in
 `index_profile`. Other profiles use `profile-<hash>/search-v4.db`. Older
-clients continue to use the separate v3 file. New directories and files
-use Unix modes 0700 and 0600.
+clients continue to use the separate v3 file, which is emptied in place once
+nothing has written to it for a week, like the v1 and v2 files before it. A
+symlink, or a file without the index tables, is left alone. New directories and
+files use Unix modes 0700 and 0600. Both databases set `secure_delete`; in
+the metadata cache, a deleted chat's title and prompt preview are overwritten
+when its row is pruned.
 When the default cache directory is not writable, both caches are served from
 a user-private copy under the temp directory, seeded from the existing files
 and re-verified session by session on the next sync (`cache_dir.rs`).
@@ -117,8 +121,8 @@ changing a project or source filter does not change collection statistics.
 Unix ctime/inode/mode and two-second racy-file policy. SQLite WAL and journal
 files are included. Non-Unix filesystems lack the ctime and inode checks, so a
 same-size edit with a restored mtime can require `--rebuild-index` there.
-Fingerprints are versioned objects; older serialized arrays trigger a one-time
-conservative refresh.
+When the extraction version changes, the next sync reparses each transcript
+from the start, ignoring byte offsets saved by the previous parser.
 
 A transcript modified inside that window is still being written. If the index
 already holds it, its rows are kept as they are and it is parsed again by the

@@ -849,7 +849,7 @@ fn mixed_claude_results_keep_independent_output_at_its_original_ordinal() {
     .unwrap();
     db.execute_batch(
         "PRAGMA foreign_keys=ON;
-        UPDATE sessions SET fingerprint=json_remove(fingerprint,'$.split_results');
+        UPDATE sessions SET fingerprint=json_set(fingerprint,'$.version',4);
         DELETE FROM messages WHERE ordinal=4;",
     )
     .unwrap();

@@ -1667,21 +1667,33 @@ fn previous_generation(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn previous_generation_named(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-    let path = dir.join(name);
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("CREATE TABLE sessions (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)")
-        .unwrap();
+    // The tables every release before v4 created.
+    filled_database(
+        &dir.join(name),
+        "sessions",
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY);
+         CREATE TABLE passages (id INTEGER PRIMARY KEY, content TEXT);
+         CREATE VIRTUAL TABLE passages_fts USING fts5(content, content='passages');",
+    )
+}
+
+fn filled_database(path: &std::path::Path, table: &str, extra: &str) -> std::path::PathBuf {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE {table} (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL); {extra}"
+    ))
+    .unwrap();
     let filler = "x".repeat(1024);
     for i in 0..512 {
         conn.execute(
-            "INSERT INTO sessions VALUES (?1, ?2)",
+            &format!("INSERT INTO {table} VALUES (?1, ?2)"),
             rusqlite::params![i.to_string(), filler],
         )
         .unwrap();
     }
     drop(conn);
-    assert!(fs::metadata(&path).unwrap().len() > 256 * 1024);
-    path
+    assert!(fs::metadata(path).unwrap().len() > 256 * 1024);
+    path.to_path_buf()
 }
 
 #[test]
@@ -1689,7 +1701,7 @@ fn opening_the_index_empties_a_previous_generation_unused_for_a_week_in_place() 
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("index");
     fs::create_dir(&dir).unwrap();
-    let old: Vec<_> = ["search-v1.db", "search-v2.db"]
+    let old: Vec<_> = ["search-v1.db", "search-v2.db", "search-v3.db"]
         .into_iter()
         .map(|name| previous_generation_named(&dir, name))
         .collect();
@@ -1706,6 +1718,35 @@ fn opening_the_index_empties_a_previous_generation_unused_for_a_week_in_place() 
         let conn = rusqlite::Connection::open(path).unwrap();
         assert_eq!(count(&conn, "SELECT count(*) FROM sqlite_schema"), 0);
     }
+}
+
+#[test]
+fn an_unrelated_database_under_an_old_index_name_is_left_alone() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("index");
+    fs::create_dir(&dir).unwrap();
+    for name in ["search-v1.db", "search-v2.db", "search-v3.db"] {
+        // Sharing one table name with the index is not enough.
+        let path = filled_database(&dir.join(name), "sessions", "");
+        age(&path, 30);
+        let before = fs::read(&path).unwrap();
+        drop(Bm25Backend::open(Some(&dir)).unwrap());
+        assert!(fs::read(&path).unwrap() == before, "{name} changed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_previous_generation_behind_a_symlink_is_left_alone() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("index");
+    fs::create_dir(&dir).unwrap();
+    let target = previous_generation_named(tmp.path(), "elsewhere.db");
+    age(&target, 30);
+    let before = fs::read(&target).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("search-v3.db")).unwrap();
+    drop(Bm25Backend::open(Some(&dir)).unwrap());
+    assert!(fs::read(&target).unwrap() == before, "the target changed");
 }
 
 #[test]
