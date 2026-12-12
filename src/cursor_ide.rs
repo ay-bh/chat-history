@@ -43,6 +43,34 @@ pub(crate) fn open_ro(path: &Path) -> Option<Connection> {
     Some(conn)
 }
 
+/// The conversation list of Cursor builds from around April 2026, as rows with
+/// the columns the listing reads from `composerHeaders`. The dates are in the
+/// header JSON, like the title; a subagent is marked there by `subagentInfo`.
+const ITEM_TABLE_HEADERS: &str = "(SELECT json_extract(head.value, '$.composerId') AS composerId,
+        json_type(head.value, '$.subagentInfo') = 'object' AS isSubagent,
+        head.value AS value
+   FROM ItemTable AS item,
+        json_each(CAST(item.value AS TEXT), '$.allComposers') AS head
+  WHERE item.key = 'composer.composerHeaders' AND head.type = 'object')";
+
+/// What to select conversation headers from: the `composerHeaders` table, or
+/// the list in `ItemTable` when there is no such table. A database with
+/// neither gets the table's name, so that reading it reports what is missing.
+fn header_source(conn: &Connection) -> &'static str {
+    let listed_in_item_table = conn
+        .prepare_cached(
+            "SELECT json_type(CAST(value AS TEXT), '$.allComposers') = 'array' FROM ItemTable
+              WHERE key = 'composer.composerHeaders'
+                AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'composerHeaders')",
+        )
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)));
+    if let Ok(true) = listed_in_item_table {
+        ITEM_TABLE_HEADERS
+    } else {
+        "composerHeaders"
+    }
+}
+
 fn sqlite_identity(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
@@ -74,7 +102,7 @@ pub(crate) fn conversation_fingerprint(path: &Path, id: &str) -> Option<String> 
         let tx = conn.unchecked_transaction().ok()?;
         let mut hash = blake3::Hasher::new();
         let (lower, upper) = bubble_key_bounds(id);
-        for (sql, values) in [
+        let mut queries = vec![
             (
                 "SELECT key, value FROM cursorDiskKV WHERE key >= ?1 AND key < ?2 ORDER BY key",
                 vec![lower, upper],
@@ -83,11 +111,17 @@ pub(crate) fn conversation_fingerprint(path: &Path, id: &str) -> Option<String> 
                 "SELECT key, value FROM cursorDiskKV WHERE key = ?1",
                 vec![format!("composerData:{id}")],
             ),
-            (
+        ];
+        // The list in ItemTable is one text for every conversation, too much
+        // to parse for each. The title, dates and folder it gives a session
+        // are compared beside this digest.
+        if header_source(&tx) != ITEM_TABLE_HEADERS {
+            queries.push((
                 "SELECT composerId, value FROM composerHeaders WHERE composerId = ?1",
                 vec![id.to_owned()],
-            ),
-        ] {
+            ));
+        }
+        for (sql, values) in queries {
             hash.update(sql.as_bytes());
             let mut stmt = tx.prepare_cached(sql).ok()?;
             let mut rows = stmt.query(rusqlite::params_from_iter(values)).ok()?;
@@ -268,7 +302,9 @@ fn conversation_shapes(path: &Path) -> Option<ConversationShapes> {
     {
         // Every column: Cursor keeps the update time and the subagent flag
         // beside the header JSON, and the listing's dates come from them.
-        let mut stmt = tx.prepare("SELECT * FROM composerHeaders").ok()?;
+        let mut stmt = tx
+            .prepare(&format!("SELECT * FROM {}", header_source(&tx)))
+            .ok()?;
         let id_column = stmt.column_index("composerId").ok()?;
         let columns = stmt.column_count();
         let rows = stmt
@@ -665,10 +701,11 @@ fn read_cursor_ide_sessions_from(db: &Path, previous: Option<IdeListing>) -> Opt
     // table is checked too so header-only rows never masquerade as readable
     // conversations. Optional header columns vary between Cursor versions and
     // are read by name below, defaulting when absent.
+    let headers = header_source(&conn);
     let supported = conn
-        .prepare("SELECT composerId, value FROM composerHeaders LIMIT 0")
+        .prepare(&format!("SELECT composerId, value FROM {headers} LIMIT 0"))
         .and(conn.prepare("SELECT key, value FROM cursorDiskKV LIMIT 0"));
-    let mut stmt = match supported.and(conn.prepare("SELECT * FROM composerHeaders")) {
+    let mut stmt = match supported.and(conn.prepare(&format!("SELECT * FROM {headers}"))) {
         Ok(s) => s,
         Err(reason) => {
             eprintln!(
@@ -1360,6 +1397,55 @@ mod tests {
         // No createdAt anywhere: creation stays unknown, activity is known.
         assert_eq!(sessions[1].created, "");
         assert_eq!(sessions[1].date, "2026-09-02");
+    }
+
+    #[test]
+    fn an_item_table_chat_keeps_its_creation_and_activity_times() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("state.vscdb");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                r#"CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+                CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+                INSERT INTO ItemTable VALUES ('composer.composerHeaders',
+                    '{"allComposers":[{"type":"head","composerId":"id","name":"older build","createdAt":1788220800000,"lastUpdatedAt":1788307200000}]}');"#,
+            )
+            .unwrap();
+        let sessions = load_cursor_ide_sessions_from(&db);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].summary, "older build");
+        assert_eq!(sessions[0].created, "2026-09-01T00:00:00Z");
+        assert_eq!(sessions[0].modified, "2026-09-02T00:00:00Z");
+    }
+
+    #[test]
+    fn an_item_table_header_change_moves_only_its_own_conversation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("state.vscdb");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+             CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);",
+        )
+        .unwrap();
+        let state = |name: &str| {
+            let list = serde_json::json!({"allComposers": [
+                {"composerId": "a", "name": name}, {"composerId": "b", "name": "kept"}
+            ]});
+            // Stored as bytes: the column is a BLOB.
+            conn.execute(
+                "INSERT INTO ItemTable VALUES ('composer.composerHeaders', ?1)",
+                [list.to_string().into_bytes()],
+            )
+            .unwrap();
+            let shapes = conversation_shapes(&db).expect("readable");
+            ["a", "b"].map(|id| shapes.shape(id))
+        };
+        let before = state("first");
+        let after = state("second");
+        assert_ne!(before[0], after[0], "the renamed chat");
+        assert_eq!(before[1], after[1], "the other chat did not change");
     }
 
     #[test]

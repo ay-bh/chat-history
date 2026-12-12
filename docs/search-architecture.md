@@ -135,6 +135,10 @@ snapshot. Indexed range and point queries stream those values without
 deserializing JSON or sorting large payloads. IDE sessions depend on these rows;
 Agent JSONL sessions also depend on the database for timestamp recovery.
 Session metadata and the enrichment profile remain fingerprinted.
+Cursor builds from around April 2026 have no composer-header rows: the headers
+are one JSON list in `ItemTable`, key `composer.composerHeaders`. The listing
+and the shapes read that list when the table is absent. The digest leaves it
+out, because the fields taken from a header are part of the session metadata.
 
 Stable database and WAL observations allow digest reuse. After the database
 changes, each conversation's shape is read first: its bubble row count and
