@@ -725,22 +725,23 @@ fn main() {
             }
         }
         Some(Commands::Resume { session_id }) => {
+            use session::ResumePlan;
             let session = resolve_session_or_exit(&sessions, &session_id);
             // A CLI store wins even when the IDE also indexes the chat; the
             // sidebar hint is for chats no store can reopen.
-            let (bin, args, workdir) = match session::resolve_resume(session) {
-                Ok(ResumeAction::Exec { bin, args, workdir }) => (bin, args, workdir),
-                Err(session::ResumeError::MissingCursorAgent) => {
+            let (bin, args, workdir) = match ResumeAction::resolve(session) {
+                ResumePlan::Exec { bin, args, workdir } => (bin, args, workdir),
+                ResumePlan::MissingCursorAgent => {
                     eprintln!("Put the Cursor Agent CLI on PATH to resume this Cursor session.");
                     std::process::exit(1);
                 }
-                Ok(ResumeAction::Print { cmdline }) => {
+                ResumePlan::Print { cmdline } => {
                     eprintln!(
                         "Not running `cursor agent` (it can install the Agent CLI). Run:\n  {cmdline}"
                     );
                     std::process::exit(1);
                 }
-                Err(session::ResumeError::Unavailable) if session.source.starts_with("cursor") => {
+                ResumePlan::Unavailable if session.source.starts_with("cursor") => {
                     // Two independent decisions: which stderr line explains
                     // the missing or unusable store, and whether the sidebar
                     // pointer follows (IDE-indexed chats, and chats with no
@@ -761,7 +762,7 @@ fn main() {
                     }
                     std::process::exit(1);
                 }
-                Err(session::ResumeError::Unavailable) => {
+                ResumePlan::Unavailable => {
                     eprintln!("Resume is not supported for {} sessions.", session.source);
                     std::process::exit(1);
                 }
