@@ -182,6 +182,7 @@ dependencies = [
  "rayon",
  "regex",
  "rusqlite",
+ "rustix",
  "ruzstd",
  "serde",
  "serde_json",

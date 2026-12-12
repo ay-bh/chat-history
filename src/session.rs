@@ -457,7 +457,10 @@ pub fn copy_session_to_dir(session: &Session, target_dir: &Path) -> std::io::Res
     if same_file(src, &destination) {
         return Ok(());
     }
-    if destination.try_exists()? {
+    // A dangling link also occupies the destination. Detect it before
+    // publishing the companion tree, even if the transcript is absent.
+    if !matches!(fs::symlink_metadata(&destination), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             format!("refusing to replace {}", destination.display()),
@@ -473,10 +476,23 @@ pub fn copy_session_to_dir(session: &Session, target_dir: &Path) -> std::io::Res
         }
         let companion = parent.join(id);
         if companion.try_exists()? {
-            copy_dir_recursive(&companion, &target_dir.join(id))?;
+            let dest = target_dir.join(id);
+            stage_companion(&companion, &dest).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("cannot copy companion to {}: {e}", dest.display()),
+                )
+            })?;
         }
     }
-    staged.persist_noclobber(destination).map_err(|e| e.error)?;
+    // Never roll back by deleting a published tree: a concurrent writer
+    // may already have added to it.
+    staged.persist_noclobber(&destination).map_err(|e| {
+        std::io::Error::new(
+            e.error.kind(),
+            format!("cannot publish {}: {}", destination.display(), e.error),
+        )
+    })?;
     Ok(())
 }
 
@@ -663,6 +679,43 @@ fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
+    }
+}
+
+// Copy privately on the destination filesystem. A read error drops the
+// partial tree, leaving the final name available for the next resume.
+fn stage_companion(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".resume-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let staging = builder.tempdir_in(dst.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    let tree = staging.path().join("companion");
+    copy_dir_recursive(src, &tree)?;
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, tree, CWD, dst, RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // Windows refuses to replace an existing directory.
+        fs::rename(tree, dst)
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        windows
+    )))]
+    {
+        // An ordinary Unix rename could silently replace an empty directory.
+        // Retain exclusive creation where no exclusive rename is available.
+        copy_dir_recursive(&tree, dst)
     }
 }
 

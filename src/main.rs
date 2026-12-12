@@ -482,7 +482,9 @@ fn main() {
 
     // Auto-install / refresh managed agent skills on first use (and later
     // upgrades). Never overwrites user-edited skills.
-    ensure_skills();
+    if std::env::var_os("CHAT_HISTORY_NO_AUTO_INSTALL").is_none() {
+        ensure_skills();
+    }
 
     let id_lookup = matches!(
         &cli.command,

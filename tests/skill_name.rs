@@ -727,3 +727,21 @@ fn automatic_install_can_be_disabled_independently_of_explicit_install() {
     c.arg("install-skill").assert().success();
     assert!(file.is_file());
 }
+
+#[test]
+fn explicit_removal_upgrades_even_when_auto_install_is_disabled() {
+    let home = TempDir::new().unwrap();
+    let h = home.path();
+    old_layout(h);
+    cmd(h)
+        .env("CHAT_HISTORY_NO_AUTO_INSTALL", "1")
+        .args(["install-skill", "--remove-old-name"])
+        .assert()
+        .success();
+    for root in [".claude/skills", ".agents/skills"] {
+        assert!(h.join(root).join("history/SKILL.md").is_file());
+        assert!(!h.join(root).join("chat-history/SKILL.md").exists());
+    }
+    refresh(h);
+    assert!(!h.join(".claude/skills/chat-history/SKILL.md").exists());
+}

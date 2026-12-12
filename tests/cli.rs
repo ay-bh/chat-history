@@ -69,6 +69,19 @@ fn repeat_claude_resume_keeps_local_turns_and_stops_on_copy_failure() {
         .stderr(predicate::str::contains("Cannot resume"));
     assert!(!work.join("launches").exists());
     fs::remove_dir(local.join(id)).unwrap();
+    let broken = project.join(id).join("broken");
+    std::os::unix::fs::symlink(project.join("missing"), &broken).unwrap();
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot copy companion"));
+    assert!(!work.join("launches").exists());
+    assert_eq!(fs::read_dir(&local).unwrap().count(), 0);
+    fs::remove_file(broken).unwrap();
+    let dangling = local.join(&file);
+    std::os::unix::fs::symlink(local.join("absent"), &dangling).unwrap();
+    cmd.assert().failure();
+    assert!(!local.join(id).exists());
+    fs::remove_file(dangling).unwrap();
     cmd.assert().success();
     let continued = format!("{line}\n{line}\n");
     fs::write(local.join(&file), &continued).unwrap();
