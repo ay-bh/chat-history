@@ -414,60 +414,93 @@ pub enum ResumeAction {
     },
 }
 
-/// Resolve binary, args, and working directory once for this invocation.
-/// Cursor Agent: `agent`, then `cursor-agent`, never exec `cursor agent`
-/// (that launcher can download the CLI as a side effect).
+/// Keep the string-based library API for callers that launch UTF-8 paths.
+/// [`ResumeAction::resolve`] also supports native paths and reports why
+/// a session cannot be resumed.
 pub fn resume_command(session: &Session) -> Option<ResumeAction> {
-    match session.source.as_str() {
-        "codex" => Some(ResumeAction::Exec {
-            bin: "codex".into(),
-            // Codex knows a continuation page by its thread.
-            args: vec!["resume".into(), thread_id(session)],
-            workdir: existing_absolute_dir(&session.project),
+    match ResumeAction::resolve(session) {
+        ResumePlan::Exec { bin, args, workdir } => Some(ResumeAction::Exec {
+            bin: bin.into_string().ok()?,
+            args,
+            workdir,
         }),
-        "claude" => Some(ResumeAction::Exec {
-            bin: "claude".into(),
-            // A subagent reopens as the session that ran it.
-            args: vec!["--resume".into(), thread_id(session)],
-            workdir: existing_absolute_dir(&session.project),
-        }),
-        // A cursor-ide row can still be a CLI chat the IDE indexes (or a
-        // CLI chat whose transcript is gone): the store decides, not the tag.
-        "cursor" | "cursor-ide" => {
-            // Only chats the Agent CLI itself stored can be resumed, and only
-            // from their own workspace; anything else would start a blank chat.
-            let cwd = crate::cursor_cli::resume_workspace(session)?;
-            let mut args = Vec::new();
-            let (bin, print_only): (String, bool) = if command_on_path("agent") {
-                ("agent".into(), false)
-            } else if command_on_path("cursor-agent") {
-                ("cursor-agent".into(), false)
-            } else if command_on_path("cursor") {
-                args.push("agent".into());
-                ("cursor".into(), true)
-            } else {
-                ("agent".into(), false)
-            };
-            args.push("--resume".into());
-            args.push(session.id.clone());
-            args.push("--workspace".into());
-            args.push(cwd.to_string_lossy().into_owned());
-            if print_only {
-                let cmdline = std::iter::once(bin.as_str())
-                    .chain(args.iter().map(String::as_str))
-                    .map(shell_quote)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                Some(ResumeAction::Print { cmdline })
-            } else {
-                Some(ResumeAction::Exec {
-                    bin,
-                    args,
-                    workdir: Some(cwd),
-                })
+        ResumePlan::Print { cmdline } => Some(ResumeAction::Print { cmdline }),
+        ResumePlan::Unavailable | ResumePlan::MissingCursorAgent => None,
+    }
+}
+
+/// A single lookup of the workspace and launcher, with no lossy path conversions.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResumePlan {
+    Exec {
+        bin: std::ffi::OsString,
+        args: Vec<String>,
+        workdir: Option<PathBuf>,
+    },
+    Print {
+        cmdline: String,
+    },
+    MissingCursorAgent,
+    Unavailable,
+}
+
+impl ResumeAction {
+    /// Resolve binary, args, and working directory once for this invocation.
+    /// Prefer the named Cursor CLI. Never exec `cursor agent`
+    /// (that launcher can download the CLI as a side effect).
+    pub fn resolve(session: &Session) -> ResumePlan {
+        match session.source.as_str() {
+            "codex" => ResumePlan::Exec {
+                bin: "codex".into(),
+                // Codex knows a continuation page by its thread.
+                args: vec!["resume".into(), thread_id(session)],
+                workdir: existing_absolute_dir(&session.project),
+            },
+            "claude" => ResumePlan::Exec {
+                bin: "claude".into(),
+                // A subagent reopens as the session that ran it.
+                args: vec!["--resume".into(), thread_id(session)],
+                workdir: existing_absolute_dir(&session.project),
+            },
+            // A cursor-ide row can still be a CLI chat the IDE indexes (or a
+            // CLI chat whose transcript is gone): the store decides, not the tag.
+            "cursor" | "cursor-ide" => {
+                // Only chats the Agent CLI itself stored can be resumed, and only
+                // from their own workspace; anything else would start a blank chat.
+                let Some(cwd) = crate::cursor_cli::resume_workspace(session) else {
+                    return ResumePlan::Unavailable;
+                };
+                let bin = executables_on_path("cursor-agent")
+                    .next()
+                    .or_else(|| executables_on_path("agent").find(|path| !is_grok_launcher(path)));
+                let args = vec![
+                    "--resume".into(),
+                    session.id.clone(),
+                    "--workspace".into(),
+                    cwd.to_string_lossy().into_owned(),
+                ];
+                // A bare name would search relative PATH entries again after chdir.
+                if let Some(bin) = bin {
+                    return ResumePlan::Exec {
+                        bin: bin.into_os_string(),
+                        args,
+                        workdir: Some(cwd),
+                    };
+                }
+                if executables_on_path("cursor").next().is_some() {
+                    let quoted = args
+                        .iter()
+                        .map(|s| shell_quote(s))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return ResumePlan::Print {
+                        cmdline: format!("cursor agent {quoted}"),
+                    };
+                }
+                ResumePlan::MissingCursorAgent
             }
+            _ => ResumePlan::Unavailable,
         }
-        _ => None,
     }
 }
 
@@ -496,14 +529,62 @@ pub(crate) fn existing_absolute_dir(project: &str) -> Option<PathBuf> {
     (dir.is_absolute() && dir.is_dir()).then_some(dir)
 }
 
-fn command_on_path(name: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
+fn executables_on_path(name: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    let dirs: Vec<_> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    dirs.into_iter()
+        // Resume changes cwd. Resolve relative PATH entries before that happens.
+        .filter_map(move |dir| std::path::absolute(dir.join(name)).ok())
+        .filter(|p| p.metadata().is_ok_and(|m| m.is_file()) && is_executable(p))
+}
+
+/// Whether this process may execute the file. Mode bits alone are not
+/// enough: a file whose owner lacks the execute bit is not executable by its
+/// owner, even when the group and others have it.
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| {
-        let p = dir.join(name);
-        p.is_file()
-    })
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &Path) -> bool {
+    true
+}
+
+fn is_grok_launcher(path: &Path) -> bool {
+    let Ok(target) = path.canonicalize() else {
+        return false;
+    };
+    target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "grok" || n.starts_with("grok-"))
+        || executables_on_path("grok").any(|grok| same_file(&grok, &target))
+}
+
+/// Whether two paths name one file. On Unix this compares device and inode,
+/// so a hard link counts as well as a symbolic link.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {

@@ -725,12 +725,23 @@ fn main() {
             }
         }
         Some(Commands::Resume { session_id }) => {
+            use session::ResumePlan;
             let session = resolve_session_or_exit(&sessions, &session_id);
             // A CLI store wins even when the IDE also indexes the chat; the
             // sidebar hint is for chats no store can reopen.
-            let action = match session::resume_command(session) {
-                Some(a) => a,
-                None if session.source.starts_with("cursor") => {
+            let (bin, args, workdir) = match ResumeAction::resolve(session) {
+                ResumePlan::Exec { bin, args, workdir } => (bin, args, workdir),
+                ResumePlan::MissingCursorAgent => {
+                    eprintln!("Put the Cursor Agent CLI on PATH to resume this Cursor session.");
+                    std::process::exit(1);
+                }
+                ResumePlan::Print { cmdline } => {
+                    eprintln!(
+                        "Not running `cursor agent` (it can install the Agent CLI). Run:\n  {cmdline}"
+                    );
+                    std::process::exit(1);
+                }
+                ResumePlan::Unavailable if session.source.starts_with("cursor") => {
                     // Two independent decisions: which stderr line explains
                     // the missing or unusable store, and whether the sidebar
                     // pointer follows (IDE-indexed chats, and chats with no
@@ -751,19 +762,10 @@ fn main() {
                     }
                     std::process::exit(1);
                 }
-                None => {
+                ResumePlan::Unavailable => {
                     eprintln!("Resume is not supported for {} sessions.", session.source);
                     std::process::exit(1);
                 }
-            };
-            if let ResumeAction::Print { cmdline } = action {
-                eprintln!(
-                    "Not running `cursor agent` (it can install the Agent CLI). Run:\n  {cmdline}"
-                );
-                std::process::exit(1);
-            }
-            let ResumeAction::Exec { bin, args, workdir } = action else {
-                unreachable!();
             };
             println!(
                 "Resuming: {}",
@@ -828,7 +830,14 @@ fn main() {
                 cmd.current_dir(dir);
             }
             let err = cmd.exec();
-            eprintln!("Failed to exec {bin}: {err}");
+            if session.source.starts_with("cursor") && err.kind() == std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "Could not launch {} ({err}). Put the Cursor Agent CLI on PATH to resume this Cursor session.",
+                    bin.to_string_lossy()
+                );
+            } else {
+                eprintln!("Failed to exec {}: {err}", bin.to_string_lossy());
+            }
             std::process::exit(1);
         }
         Some(Commands::Find { session_id }) => {

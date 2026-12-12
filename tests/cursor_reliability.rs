@@ -82,9 +82,11 @@ fn resume_keeps_the_resolved_workspace_when_stores_change() {
         // Deterministically simulate the original store disappearing after
         // command resolution, before the working directory is consumed.
         fs::remove_file(root.join(format!(".cursor/chats/workspace-hash/{ID}/store.db"))).unwrap();
-        let ResumeAction::Exec { args, workdir, .. } = action else {
+        let ResumeAction::Exec { bin, args, workdir } = action else {
             panic!("expected exec")
         };
+        let bin: String = bin;
+        assert_eq!(Path::new(&bin), root.join("bin/agent"));
         assert_eq!(args.last().unwrap(), root.to_str().unwrap());
         assert_eq!(workdir, Some(root));
         return;
@@ -101,7 +103,7 @@ fn resume_keeps_the_resolved_workspace_when_stores_change() {
         ])
         .env(CHILD, tmp.path())
         .env("HOME", tmp.path())
-        .env("PATH", "")
+        .env("PATH", agent_shim(&tmp))
         .assert()
         .success();
 }
@@ -118,13 +120,13 @@ fn cli_store_with(tmp: &TempDir, hash: &str, meta: serde_json::Value) -> std::pa
 
 /// A fake `agent` on PATH so resume can exec without launching Cursor.
 fn agent_shim(tmp: &TempDir) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let bin = tmp.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let shim = bin.join("agent");
-    fs::write(&shim, "#!/bin/sh\nprintf 'SHIM workspace: %s\\n' \"$4\"\n").unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
-    format!("{}:/usr/bin:/bin", bin.display())
+    write_executable(
+        &bin.join("agent"),
+        "#!/bin/sh\nprintf 'SHIM workspace: %s\\n' \"$4\"\n",
+    );
+    bin.display().to_string()
 }
 
 #[test]
@@ -608,7 +610,6 @@ fn native_cursor_timestamps_enable_timeframe_search() {
 #[cfg(unix)]
 #[test]
 fn resume_arguments_cwd_and_fallback_note_use_the_same_workspace() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new().unwrap();
     let original = cli_store(&tmp, true);
     let alternate = alternate_cli_store(&tmp, &original);
@@ -625,9 +626,10 @@ fn resume_arguments_cwd_and_fallback_note_use_the_same_workspace() {
         .success();
     let bin = tmp.path().join("bin");
     fs::create_dir(&bin).unwrap();
-    let shim = bin.join("agent");
-    fs::write(&shim, "#!/bin/sh\nprintf 'SHIM workspace: %s\\n' \"$4\"\nprintf 'SHIM cwd: %s\\n' \"$(pwd -P)\"\n").unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(
+        &bin.join("agent"),
+        "#!/bin/sh\nprintf 'SHIM workspace: %s\\n' \"$4\"\nprintf 'SHIM cwd: %s\\n' \"$(pwd -P)\"\n",
+    );
     for fallback in [false, true] {
         if fallback {
             fs::remove_file(original.join("store.db")).unwrap();
@@ -639,7 +641,7 @@ fn resume_arguments_cwd_and_fallback_note_use_the_same_workspace() {
         };
         let output = command(&tmp)
             .args(["resume", ID])
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("PATH", &bin)
             .assert()
             .success()
             .stdout(predicate::str::contains(format!(
@@ -892,4 +894,187 @@ fn an_unreadable_cursor_database_does_not_freeze_an_agent_transcript() {
         search("uniqueappended").contains(ID),
         "quiet transcript re-parsed"
     );
+}
+
+/// Writes an executable script from a child process. A file this test process
+/// held open for writing could be inherited by a sibling test's fork, and
+/// executing it while that child still held it would fail with ETXTBSY.
+#[cfg(unix)]
+fn write_executable(path: &Path, script: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+fn resume_with_path(tmp: &TempDir, bin: &Path) -> Command {
+    let mut cmd = command(tmp);
+    cmd.env("PATH", bin).args(["resume", ID]);
+    cmd
+}
+
+// APFS requires valid UTF-8 in filenames.
+#[cfg(target_os = "linux")]
+#[test]
+fn resume_preserves_non_utf8_launcher_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let bin = tmp.path().join(std::ffi::OsStr::from_bytes(b"bin-\xff"));
+    fs::create_dir(&bin).unwrap();
+    write_executable(&bin.join("cursor-agent"), "#!/bin/sh\necho CURSOR\n");
+    resume_with_path(&tmp, &bin)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("CURSOR"));
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_cursor_agent_does_not_retry_path_in_the_workspace() {
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let launch = tmp.path().join("launch");
+    fs::create_dir_all(launch.join("bin")).unwrap();
+    fs::create_dir(tmp.path().join("bin")).unwrap();
+    write_executable(
+        &tmp.path().join("bin/cursor-agent"),
+        "#!/bin/sh\necho WRONG-WORKSPACE\nexit 42\n",
+    );
+    command(&tmp)
+        .current_dir(launch)
+        .env("PATH", "bin")
+        .args(["resume", ID])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("WRONG-WORKSPACE").not())
+        .stderr(predicate::str::contains("Cursor Agent CLI on PATH"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cursor_resume_avoids_the_grok_agent_alias() {
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let grok = bin.join("grok-macos-aarch64");
+    write_executable(&grok, "#!/bin/sh\necho WRONG-GROK\nexit 42\n");
+    std::os::unix::fs::symlink(&grok, bin.join("agent")).unwrap();
+    resume_with_path(&tmp, &bin)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("Cursor Agent CLI"))
+        .stdout(predicate::str::contains("WRONG-GROK").not());
+    write_executable(&bin.join("cursor-agent"), "#!/bin/sh\necho \"CURSOR $*\"\n");
+    resume_with_path(&tmp, &bin)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "CURSOR --resume {ID} --workspace"
+        )));
+}
+
+#[cfg(unix)]
+#[test]
+fn cursor_resume_avoids_an_agent_hard_linked_to_grok() {
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    // The link keeps its own name and canonical path; only the inode matches.
+    write_executable(&bin.join("grok"), "#!/bin/sh\necho WRONG-GROK\nexit 42\n");
+    fs::hard_link(bin.join("grok"), bin.join("agent")).unwrap();
+    resume_with_path(&tmp, &bin)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("Cursor Agent CLI"))
+        .stdout(predicate::str::contains("WRONG-GROK").not());
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_runs_the_legacy_agent_after_a_grok_alias_on_path() {
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let launch_dir = tmp.path().join("launch");
+    for name in ["first", "second"] {
+        fs::create_dir_all(launch_dir.join(name)).unwrap();
+    }
+    let grok = launch_dir.join("first/grok");
+    write_executable(&grok, "#!/bin/sh\nexit 42\n");
+    fs::hard_link(&grok, launch_dir.join("first/agent")).unwrap();
+    write_executable(
+        &launch_dir.join("second/agent"),
+        "#!/bin/sh\necho \"LEGACY $*\"\n",
+    );
+    command(&tmp)
+        .current_dir(launch_dir)
+        .env("PATH", "first:second")
+        .args(["resume", ID])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "LEGACY --resume {ID} --workspace"
+        )));
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_skips_a_cursor_agent_its_owner_cannot_run() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root may run a file with any execute bit set.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+    for dir in [&first, &second] {
+        fs::create_dir(dir).unwrap();
+    }
+    let blocked = first.join("cursor-agent");
+    write_executable(&blocked, "#!/bin/sh\necho BLOCKED\n");
+    // Group and others may execute it; its owner, this process, may not.
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o655)).unwrap();
+    write_executable(
+        &second.join("cursor-agent"),
+        "#!/bin/sh\necho \"RUNNABLE $*\"\n",
+    );
+    command(&tmp)
+        .env("PATH", std::env::join_paths([&first, &second]).unwrap())
+        .args(["resume", ID])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("RUNNABLE --resume {ID}")));
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_explains_a_resolved_cursor_agent_that_fails_to_launch() {
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    // A missing interpreter makes exec report NotFound for a file that exists,
+    // as when an upgrade removes the CLI between lookup and launch.
+    write_executable(&bin.join("cursor-agent"), "#!/nonexistent/interpreter\n");
+    command(&tmp)
+        .env("PATH", &bin)
+        .args(["resume", ID])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("Cursor Agent CLI on PATH"));
 }

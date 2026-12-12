@@ -3,6 +3,28 @@ use predicates::prelude::*;
 use std::fs;
 use tempfile::TempDir;
 
+/// Writes an executable script from a child process. A file this test process
+/// held open for writing could be inherited by a sibling test's fork, and
+/// executing it while that child still held it would fail with ETXTBSY.
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, script: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 fn isolated_cmd() -> (Command, TempDir) {
     let tmp = TempDir::new().unwrap();
     let mut cmd = Command::cargo_bin("chat-history").unwrap();
@@ -2563,7 +2585,6 @@ fn cursor_transcript_without_cli_store_prints_sidebar_hint() {
 #[cfg(unix)]
 #[test]
 fn cursor_transcript_with_cli_store_resumes_in_its_workspace() {
-    use std::os::unix::fs::PermissionsExt;
     let (mut cmd, tmp) = isolated_cmd();
     let id = "dddd2222-2222-4333-8444-555555555555";
     setup_cursor_agent_jsonl(&tmp, "Users-test-myapp", id);
@@ -2591,15 +2612,12 @@ fn cursor_transcript_with_cli_store_resumes_in_its_workspace() {
     // A shim `agent` that only echoes how it was invoked.
     let bin = tmp.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let shim = bin.join("agent");
-    fs::write(
-        &shim,
+    write_executable(
+        &bin.join("agent"),
         "#!/bin/sh\necho \"SHIM agent $*\"\necho \"SHIM cwd $(pwd -P)\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     cmd.env("NO_COLOR", "1")
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("PATH", &bin)
         .args(["resume", "dddd2222"])
         .assert()
         .success()
