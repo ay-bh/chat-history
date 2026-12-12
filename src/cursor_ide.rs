@@ -664,6 +664,13 @@ pub fn load_cursor_ide_sessions() -> Vec<Session> {
     load_cursor_ide_sessions_from(&global_vscdb())
 }
 
+/// [`load_cursor_ide_sessions`], with the subagents named by a read that
+/// failed after reaching them. Such a read lists nothing, but the Agent
+/// transcripts of those subagents stay hidden for the run.
+pub(crate) fn load_cursor_ide_sessions_and_unlisted_children() -> (Vec<Session>, Vec<String>) {
+    load_cursor_ide_listing(&global_vscdb())
+}
+
 /// The listed IDE conversations with the shape each row was built from, so
 /// that after the database changes only the rows whose conversation changed
 /// are read again.
@@ -679,8 +686,13 @@ struct IdeListing {
 }
 
 fn load_cursor_ide_sessions_from(db: &Path) -> Vec<Session> {
+    load_cursor_ide_listing(db).0
+}
+
+fn load_cursor_ide_listing(db: &Path) -> (Vec<Session>, Vec<String>) {
+    let mut unlisted_children = Vec::new();
     let mut sessions = crate::catalog::read_with("cursor-ide", "listing", db, true, |previous| {
-        read_cursor_ide_sessions_from(db, previous)
+        read_cursor_ide_sessions_from(db, previous, &mut unlisted_children)
     })
     .map(|listing| listing.sessions)
     .unwrap_or_default();
@@ -689,10 +701,16 @@ fn load_cursor_ide_sessions_from(db: &Path) -> Vec<Session> {
     for session in &mut sessions {
         session.date = iso_date(&session.modified);
     }
-    sessions
+    (sessions, unlisted_children)
 }
 
-fn read_cursor_ide_sessions_from(db: &Path, previous: Option<IdeListing>) -> Option<IdeListing> {
+/// `unlisted_children` receives the subagents read before a failure that
+/// leaves no listing.
+fn read_cursor_ide_sessions_from(
+    db: &Path,
+    previous: Option<IdeListing>,
+    unlisted_children: &mut Vec<String>,
+) -> Option<IdeListing> {
     if !db.exists() {
         return None;
     }
@@ -738,18 +756,15 @@ fn read_cursor_ide_sessions_from(db: &Path, previous: Option<IdeListing>) -> Opt
     let optional_int = |row: &rusqlite::Row, name: &str| {
         row.get::<_, Option<i64>>(name).ok().flatten().unwrap_or(0)
     };
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>("composerId")?,
-            optional_int(row, "createdAt"),
-            optional_int(row, "lastUpdatedAt"),
-            optional_int(row, "isSubagent") != 0,
-            blob_text(row.get_ref("value")?),
-        ))
-    });
-    let Ok(rows) = rows else {
-        return None;
+    // A read that stops partway gives no listing: a short one would be
+    // cached as complete and served until the database next changes.
+    let failed = |reason: rusqlite::Error| {
+        eprintln!(
+            "Warning: reading Cursor history database {} failed: {reason}. Its IDE chats are left out of this run; agent transcript files are still searched.",
+            db.display()
+        );
     };
+    let mut rows = stmt.query([]).map_err(failed).ok()?;
     // Bubble counts come from the shared shapes snapshot, which the index sync
     // reuses; the plain count query stands in when the shapes cannot be read.
     let shapes = current_shapes(db);
@@ -759,8 +774,25 @@ fn read_cursor_ide_sessions_from(db: &Path, previous: Option<IdeListing>) -> Opt
         HashMap::new()
     };
     let file = db.to_string_lossy().to_string();
-    for row in rows.flatten() {
-        let (id, mut created_ms, mut updated_ms, mut is_sidechain, raw) = row;
+    loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(reason) => {
+                failed(reason);
+                let read = listing.sessions.into_iter();
+                unlisted_children.extend(read.filter(|s| s.is_sidechain).map(|s| s.id));
+                return None;
+            }
+        };
+        // One row that cannot be used is skipped; the rest are still listed.
+        let (Ok(id), Ok(raw)) = (row.get::<_, String>("composerId"), row.get_ref("value")) else {
+            continue;
+        };
+        let raw = blob_text(raw);
+        let mut created_ms = optional_int(row, "createdAt");
+        let mut updated_ms = optional_int(row, "lastUpdatedAt");
+        let mut is_sidechain = optional_int(row, "isSubagent") != 0;
         let shape = shapes.as_ref().map(|s| s.shape(&id));
         if let Some(shape) = shape.as_deref()
             && let Some((kept, session, text_prompt)) = reusable.get(&id)
@@ -995,6 +1027,55 @@ mod tests {
             assert_eq!(messages.len(), 1, "{data}");
             assert_eq!(messages[0].content, "readable bubble");
         }
+    }
+
+    /// Three chats behind a `composerHeaders` view, read in rowid order.
+    fn listing_db(dir: &Path) -> (std::path::PathBuf, Connection) {
+        let db = dir.join("state.vscdb");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stored (composerId, value TEXT);
+             CREATE VIEW composerHeaders AS
+               SELECT composerId, json_extract(value, '$.createdAt') AS createdAt, value FROM stored;
+             CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);",
+        )
+        .unwrap();
+        for n in 1..=3 {
+            conn.execute(
+                "INSERT INTO stored VALUES (?1, ?2)",
+                [
+                    format!("aaaa1111-bbbb-cccc-dddd-eeeeeeeeeee{n}"),
+                    format!(r#"{{"name":"Chat {n}","createdAt":{n}000}}"#),
+                ],
+            )
+            .unwrap();
+        }
+        (db, conn)
+    }
+
+    fn listed(db: &Path) -> Option<Vec<String>> {
+        let listing = read_cursor_ide_sessions_from(db, None, &mut Vec::new())?;
+        Some(listing.sessions.into_iter().map(|s| s.summary).collect())
+    }
+
+    #[test]
+    fn a_read_that_fails_partway_gives_no_listing_rather_than_a_short_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (db, conn) = listing_db(tmp.path());
+        assert_eq!(listed(&db).expect("readable").len(), 3);
+        // The view raises "malformed JSON" when the scan reaches the second row.
+        conn.execute("UPDATE stored SET value = '{broken' WHERE rowid = 2", [])
+            .unwrap();
+        assert_eq!(listed(&db), None);
+    }
+
+    #[test]
+    fn a_row_whose_id_is_not_text_is_skipped_without_failing_the_listing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (db, conn) = listing_db(tmp.path());
+        conn.execute("UPDATE stored SET composerId = x'ff' WHERE rowid = 2", [])
+            .unwrap();
+        assert_eq!(listed(&db).expect("readable"), ["Chat 1", "Chat 3"]);
     }
 
     #[test]
