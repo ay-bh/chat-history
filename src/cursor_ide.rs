@@ -664,6 +664,13 @@ pub fn load_cursor_ide_sessions() -> Vec<Session> {
     load_cursor_ide_sessions_from(&global_vscdb())
 }
 
+/// [`load_cursor_ide_sessions`], with the subagents named by a read that
+/// failed after reaching them. Such a read lists nothing, but the Agent
+/// transcripts of those subagents stay hidden for the run.
+pub(crate) fn load_cursor_ide_sessions_and_unlisted_children() -> (Vec<Session>, Vec<String>) {
+    load_cursor_ide_listing(&global_vscdb())
+}
+
 /// The listed IDE conversations with the shape each row was built from, so
 /// that after the database changes only the rows whose conversation changed
 /// are read again.
@@ -679,8 +686,13 @@ struct IdeListing {
 }
 
 fn load_cursor_ide_sessions_from(db: &Path) -> Vec<Session> {
+    load_cursor_ide_listing(db).0
+}
+
+fn load_cursor_ide_listing(db: &Path) -> (Vec<Session>, Vec<String>) {
+    let mut unlisted_children = Vec::new();
     let mut sessions = crate::catalog::read_with("cursor-ide", "listing", db, true, |previous| {
-        read_cursor_ide_sessions_from(db, previous)
+        read_cursor_ide_sessions_from(db, previous, &mut unlisted_children)
     })
     .map(|listing| listing.sessions)
     .unwrap_or_default();
@@ -689,10 +701,16 @@ fn load_cursor_ide_sessions_from(db: &Path) -> Vec<Session> {
     for session in &mut sessions {
         session.date = iso_date(&session.modified);
     }
-    sessions
+    (sessions, unlisted_children)
 }
 
-fn read_cursor_ide_sessions_from(db: &Path, previous: Option<IdeListing>) -> Option<IdeListing> {
+/// `unlisted_children` receives the subagents read before a failure that
+/// leaves no listing.
+fn read_cursor_ide_sessions_from(
+    db: &Path,
+    previous: Option<IdeListing>,
+    unlisted_children: &mut Vec<String>,
+) -> Option<IdeListing> {
     if !db.exists() {
         return None;
     }
@@ -756,7 +774,17 @@ fn read_cursor_ide_sessions_from(db: &Path, previous: Option<IdeListing>) -> Opt
         HashMap::new()
     };
     let file = db.to_string_lossy().to_string();
-    while let Some(row) = rows.next().map_err(failed).ok()? {
+    loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(reason) => {
+                failed(reason);
+                let read = listing.sessions.into_iter();
+                unlisted_children.extend(read.filter(|s| s.is_sidechain).map(|s| s.id));
+                return None;
+            }
+        };
         // One row that cannot be used is skipped; the rest are still listed.
         let (Ok(id), Ok(raw)) = (row.get::<_, String>("composerId"), row.get_ref("value")) else {
             continue;
@@ -1026,7 +1054,7 @@ mod tests {
     }
 
     fn listed(db: &Path) -> Option<Vec<String>> {
-        let listing = read_cursor_ide_sessions_from(db, None)?;
+        let listing = read_cursor_ide_sessions_from(db, None, &mut Vec::new())?;
         Some(listing.sessions.into_iter().map(|s| s.summary).collect())
     }
 
