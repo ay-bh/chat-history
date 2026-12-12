@@ -353,7 +353,19 @@ pub fn inspect_session(session: &Session) -> Option<InspectInfo> {
     let asked = messages
         .iter()
         .filter(|m| m.role == "user")
-        .map(|m| crate::parser::display_title(&m.content, 160))
+        .map(|m| {
+            if session.source == "grok-desktop" {
+                // The desktop parser already removed the context envelope.
+                let line = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut title: String = line.chars().take(160).collect();
+                if title.len() < line.len() {
+                    title.push('…');
+                }
+                title
+            } else {
+                crate::parser::display_title(&m.content, 160)
+            }
+        })
         .find(|t| !t.is_empty())
         .unwrap_or_default();
     decisions.truncate(5);

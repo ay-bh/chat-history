@@ -371,3 +371,29 @@ fn a_cached_ide_listing_follows_the_local_day_of_each_run() {
     assert!(!listed("Asia/Kolkata", "2026-10-31"));
     assert!(listed("Asia/Kolkata", "2026-11-01"));
 }
+
+#[test]
+fn stale_index_and_late_subagent_description_do_not_hide_live_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let transcript = claude(&tmp, "live", "Current title");
+    let root = transcript.parent().unwrap();
+    let index = root.join("sessions-index.json");
+    write(
+        &index,
+        &json!({"entries":[{"sessionId":ID,"fullPath":root.join("gone.jsonl"),"summary":"Gone"}]})
+            .to_string(),
+    );
+    let child = root.join(ID).join("subagents/agent-123.jsonl");
+    write(&child, &fs::read_to_string(&transcript).unwrap());
+    let args = ["--source", "claude", "--sidechains", "-v"];
+    assert!(same_as_uncached(&tmp, &args).contains("Current title"));
+    write(
+        &child.with_extension("meta.json"),
+        r#"{"description":"New child description"}"#,
+    );
+    assert!(
+        String::from_utf8(output(&tmp, &args, true))
+            .unwrap()
+            .contains("New child description")
+    );
+}

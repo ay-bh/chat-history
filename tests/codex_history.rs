@@ -522,3 +522,48 @@ fn view_and_export_show_long_tool_output_whole() {
         .success()
         .stdout(predicate::str::contains("MIDDLE-OF-THE-LOG"));
 }
+
+#[test]
+fn recent_compression_is_not_recent_activity() {
+    let tmp = TempDir::new().unwrap();
+    let h = tmp.path();
+    let id = "01a00000-0000-7000-8000-000000000009";
+    let dir = day_dir(h, "2020-01-01");
+    let start = "2020-01-01T01:00:00Z";
+    write_compressed(
+        &dir.join(format!("rollout-2020-01-01T01-00-00-{id}.jsonl.zst")),
+        &rollout(id, start, &[(start, "old narwhal", "Done.")]),
+    );
+    cmd(h)
+        .args(["search", id, "--timeframe", "1d", "--json"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("\"count\":0").or(predicate::str::contains("\"count\": 0")),
+        );
+    // The project name is a title-field match, independent of the message text.
+    cmd(h)
+        .args(["search", "proj", "--timeframe", "1d", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(id).not());
+    let newer = "01a00000-0000-7000-8000-000000000010";
+    let path = dir.join(format!("rollout-2021-01-01T01-00-00-{newer}.jsonl"));
+    let at = "2021-01-01T01:00:00Z";
+    fs::write(
+        &path,
+        rollout(newer, at, &[(at, "newer bluebird", "Done.")]),
+    )
+    .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_609_462_800))
+        .unwrap();
+    cmd(h)
+        .args(["view", "--last", "--plain"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("newer bluebird"));
+}

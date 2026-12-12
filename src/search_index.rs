@@ -497,6 +497,9 @@ struct Fingerprint {
     /// can continue from there.
     #[serde(default)]
     tail: Option<ClaudeTail>,
+    // Only Claude logs with prior history calls need the mixed-result migration.
+    #[serde(default)]
+    split_results: bool,
 }
 
 impl Fingerprint {
@@ -685,6 +688,7 @@ fn fingerprint(
     .ok()?;
     Some(Fingerprint {
         version: EXTRACTION_VERSION,
+        split_results: true,
         signature: Some(signature),
         cursor,
         tail: previous.and_then(|p| p.tail.clone()),
@@ -841,7 +845,19 @@ impl Bm25Backend {
         let shapes = CursorShapes::default();
         let fingerprints: HashMap<_, Fingerprint> = existing
             .iter()
-            .filter_map(|(k, v)| serde_json::from_str(v).ok().map(|s| (k.clone(), s)))
+            .filter_map(|(k, v)| {
+                let stamp: Fingerprint = serde_json::from_str(v).ok()?;
+                if !stamp.split_results
+                    && stamp
+                        .tail
+                        .as_ref()
+                        .is_some_and(|t| !t.history_calls.is_empty())
+                {
+                    // An old tail would retain any incorrectly omitted result.
+                    return None;
+                }
+                Some((k.clone(), stamp))
+            })
             .collect();
         let plan: Vec<(String, Option<Fingerprint>, bool)> = corpus
             .par_iter()
@@ -1010,7 +1026,12 @@ impl Bm25Backend {
                             },
                         }
                     } else {
-                        match read_session_messages(session, true) {
+                        let messages = if session.source == "grok-desktop" {
+                            crate::agent_host::collect_messages(session, true)
+                        } else {
+                            read_session_messages(session, true)
+                        };
+                        match messages {
                             Some(messages) => Parsed::Whole {
                                 messages,
                                 tail: None,
@@ -1398,6 +1419,7 @@ fn extract_parsed(
                 .is_some_and(|(a, b)| a.matches(b));
             let mut stamp = after.unwrap_or(Fingerprint {
                 version: EXTRACTION_VERSION,
+                split_results: true,
                 signature: None,
                 cursor: None,
                 tail: None,
@@ -1500,6 +1522,7 @@ fn extract_session(
             || empty_parse_is_durable(session));
     let mut stamp = after.unwrap_or(Fingerprint {
         version: EXTRACTION_VERSION,
+        split_results: true,
         signature: None,
         cursor: None,
         tail: None,
@@ -1674,12 +1697,7 @@ fn metadata_message(session: &Session) -> Message {
     }
     Message {
         uuid: "index-title".into(),
-        timestamp: if session.modified.is_empty() {
-            &session.created
-        } else {
-            &session.modified
-        }
-        .clone(),
+        timestamp: session.activity_time().to_owned(),
         role: "user".into(),
         content: fields
             .into_iter()
@@ -2035,7 +2053,7 @@ impl SearchBackend for Bm25Backend {
                  JOIN passages p ON p.id = passages_fts.rowid
                  JOIN messages m ON m.id = p.message_id
                  WHERE passages_fts MATCH ?1
-                   AND (?2 IS NULL OR m.timestamp >= ?2)
+                   AND (?2 IS NULL OR m.timestamp >= ?2 OR m.ordinal = 0)
                    AND (?3 != 'errors' OR m.errors = 1)
                    AND (?3 != 'tools' OR m.tools = 1)
                    AND (?3 != 'files' OR m.files = 1)",
@@ -2050,6 +2068,19 @@ impl SearchBackend for Bm25Backend {
                 let Some(&key) = row.get_ref(1)?.as_str().ok().and_then(|key| rank.get(key)) else {
                     continue;
                 };
+                // Old title rows can carry compression time. Resolve them
+                // live so upgrading does not reparse every compressed rollout.
+                let ordinal: i64 = row.get(4)?;
+                let timestamp = if ordinal == 0 {
+                    let time = parse_any_timestamp(selected[keys[key]].activity_time())
+                        .map(|t| t.timestamp_millis());
+                    if cutoff.is_some() && time < cutoff {
+                        continue;
+                    }
+                    time
+                } else {
+                    row.get(5)?
+                };
                 let passage: i64 = row.get(3)?;
                 let bm25: f64 = row.get(2)?;
                 // The same operations, in the same order, as the SQL it replaces.
@@ -2061,9 +2092,9 @@ impl SearchBackend for Bm25Backend {
                 let together = if phrase.contains(&passage) { 1.0 } else { 0.0 };
                 candidates.push(Candidate {
                     score: bm25 * (1.0 + 0.25 * all + 0.15 * together),
-                    timestamp: row.get(5)?,
+                    timestamp,
                     key,
-                    ordinal: row.get(4)?,
+                    ordinal,
                     passage,
                     message: row.get(0)?,
                 });
@@ -2112,6 +2143,9 @@ impl SearchBackend for Bm25Backend {
             }
             let payload: String = hydrate.query_row([id], |r| r.get(0))?;
             let mut message: Message = serde_json::from_str(&payload)?;
+            if candidate.ordinal == 0 {
+                message.timestamp = session.activity_time().to_owned();
+            }
             // Preserve code, digits, quotes, case and the full message. The
             // similar-search fuzzy signature conflates E100/E200 and shared preambles.
             // Dedup is per conversation so the same error text in another

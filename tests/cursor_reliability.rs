@@ -1080,3 +1080,38 @@ fn resume_explains_a_resolved_cursor_agent_that_fails_to_launch() {
         .code(1)
         .stderr(predicate::str::contains("Cursor Agent CLI on PATH"));
 }
+
+#[test]
+fn ide_child_classification_survives_merging_into_a_transcript() {
+    let tmp = TempDir::new().unwrap();
+    transcript(&tmp, true);
+    ide_db_with_bubble(&tmp, true);
+    rusqlite::Connection::open(tmp.path().join("cursor-user/globalStorage/state.vscdb"))
+        .unwrap()
+        .execute("UPDATE composerHeaders SET isSubagent=1", [])
+        .unwrap();
+    for source in [
+        &[][..],
+        &["--source", "cursor"],
+        &["--source", "cursor-ide"],
+    ] {
+        command(&tmp)
+            .args(source)
+            .arg("-v")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID).not());
+        command(&tmp)
+            .args(source)
+            .args(["search", "uniquecache", "--json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID).not());
+        command(&tmp)
+            .args(source)
+            .args(["search", "uniquecache", "--json", "--sidechains"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID));
+    }
+}

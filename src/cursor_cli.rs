@@ -217,6 +217,7 @@ fn merge_cli_sessions_from(sessions: &mut Vec<Session>, root: &Path) {
     }
     for (id, mut chats) in copies {
         rank(&mut chats);
+        let child = chats.iter().any(|c| c.is_subagent);
         let listed: Vec<&mut Session> = sessions
             .iter_mut()
             .filter(|s| s.id.eq_ignore_ascii_case(&id))
@@ -225,11 +226,14 @@ fn merge_cli_sessions_from(sessions: &mut Vec<Session>, root: &Path) {
             // Nothing else proves the chat happened: list it only if Cursor
             // itself would (the store may still be resumable).
             if chats.iter().any(|c| c.has_conversation) {
-                push_store_only(sessions, id, chats.swap_remove(0));
+                let mut chat = chats.swap_remove(0);
+                chat.is_subagent |= child;
+                push_store_only(sessions, id, chat);
             }
             continue;
         }
         for session in listed {
+            session.is_sidechain |= child;
             // A transcript's `project` is the decoded workspace path, else the
             // raw `~/.cursor/projects/<slug>`, else empty (hook-registered).
             // Take only the copy from that workspace so another copy's title

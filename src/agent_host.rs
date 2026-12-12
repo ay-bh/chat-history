@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 const SOURCE: &str = Source::GrokDesktop.as_str();
 /// Invalidates both cached summaries and indexed messages when decoding changes.
-pub(crate) const PROMPT_VERSION: &str = "desktop-prompts-v4";
+pub(crate) const PROMPT_VERSION: &str = "desktop-prompts-v5";
 
 fn grok_home() -> Option<PathBuf> {
     std::env::var_os("GROK_HOME")
@@ -37,13 +37,62 @@ struct Metadata {
     workspace_paths: Option<Vec<String>>,
 }
 
+// A closed WAL database may need SQLite to create sidecars even for a
+// read-only query. If that creation is denied, open a private copy only
+// when the source stays still and has no outstanding journals.
+fn closed_wal_snapshot(path: &Path) -> Option<(rusqlite::Connection, tempfile::TempDir)> {
+    use std::io::Read;
+    let quiet = || {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            if Path::new(&sidecar).try_exists().ok()? {
+                return None;
+            }
+        }
+        catalog::fingerprint(path, true)
+    };
+    let before = quiet()?;
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0; 20];
+    file.read_exact(&mut header).ok()?;
+    if !header.starts_with(b"SQLite format 3\0") || header[18..] != [2, 2] {
+        return None;
+    }
+    let dir = tempfile::tempdir().ok()?;
+    let copy = dir.path().join("snapshot.sqlite");
+    fs::copy(path, &copy).ok()?;
+    if quiet()? != before {
+        return None;
+    }
+    Some((open_ro(&copy)?, dir))
+}
+
+fn open_desktop(path: &Path) -> Option<(rusqlite::Connection, Option<tempfile::TempDir>)> {
+    let conn = open_ro(path)?;
+    match conn.query_row("PRAGMA schema_version", [], |_| Ok(())) {
+        Ok(()) => Some((conn, None)),
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen)
+            ) =>
+        {
+            drop(conn);
+            let (snapshot, dir) = closed_wal_snapshot(path)?;
+            Some((snapshot, Some(dir)))
+        }
+        Err(_) => None,
+    }
+}
+
 fn child_ids(root: &Path) -> Option<HashSet<String>> {
     let path = root.join("data.sqlite");
     if !path.try_exists().ok()? {
         return Some(HashSet::new());
     }
     catalog::read(SOURCE, "children-v2", &path, true, || {
-        let conn = open_ro(&path)?;
+        let (conn, _snapshot) = open_desktop(&path)?;
         let mut stmt = conn.prepare("SELECT value FROM ItemTable WHERE key >= 'agentHostDaemon:subagentChild:' AND key < 'agentHostDaemon:subagentChild;'").ok()?;
         let mut rows = stmt.query([]).ok()?;
         let mut ids = HashSet::new();
@@ -65,7 +114,7 @@ pub(crate) fn native_sessions() -> Vec<Session> {
     let children = child_ids(&root);
     if children.is_none() {
         eprintln!(
-            "Warning: could not read Grok Build subagent records. Desktop chats are hidden unless --sidechains is set."
+            "Warning: could not read Grok Build subagent records. Desktop chats are hidden unless --sidechains is set. Check access to data.sqlite and its SQLite sidecars."
         );
     }
     dirs.flatten()
@@ -118,7 +167,7 @@ pub(crate) fn native_sessions() -> Vec<Session> {
             if let Some((count, first)) = catalog::read(SOURCE, PROMPT_VERSION, &db, true, || {
                 let mut count = 0u64;
                 let mut first = String::new();
-                visit_messages(&session, |m| {
+                visit_messages(&session, false, |m| {
                     count += 1;
                     if first.is_empty() && m.role == "user" {
                         first = m.content.chars().take(300).collect();
@@ -128,6 +177,8 @@ pub(crate) fn native_sessions() -> Vec<Session> {
             }) {
                 session.messages = count;
                 session.first_prompt = first;
+            } else {
+                eprintln!("Warning: could not read Grok Build session {}. Check access to session.sqlite and its SQLite sidecars.", session.id);
             }
             Some(session)
         })
@@ -137,8 +188,12 @@ pub(crate) fn native_sessions() -> Vec<Session> {
 // This ordered pointer list is the conversation. Other blobs may be unrelated
 // workspace files, checkpoints or earlier versions of the prompt.
 pub(crate) fn read_messages(session: &Session) -> Option<Vec<Message>> {
+    collect_messages(session, false)
+}
+
+pub(crate) fn collect_messages(session: &Session, indexing: bool) -> Option<Vec<Message>> {
     let mut messages = Vec::new();
-    visit_messages(session, |m| messages.push(m))?;
+    visit_messages(session, indexing, |m| messages.push(m))?;
     Some(messages)
 }
 
@@ -172,8 +227,9 @@ fn context_body<'a>(after: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
             }
         } else if let Some(attrs) = tail[1..].strip_prefix(tag)
             && (attrs.starts_with('>') || attrs.starts_with(char::is_whitespace))
-            && let Some((attrs, _)) = attrs.split_once('>')
-            && !attrs.trim_end().ends_with('/')
+            && let Some(end) = attrs.find(['<', '>'])
+            && attrs.as_bytes()[end] == b'>'
+            && !attrs[..end].trim_end().ends_with('/')
         {
             depth += 1;
         }
@@ -282,8 +338,8 @@ fn turn_time(stamp: &str) -> Option<String> {
     )
 }
 
-fn visit_messages(session: &Session, mut visit: impl FnMut(Message)) -> Option<()> {
-    let conn = open_ro(Path::new(&session.file))?;
+fn visit_messages(session: &Session, indexing: bool, mut visit: impl FnMut(Message)) -> Option<()> {
+    let (conn, _snapshot) = open_desktop(Path::new(&session.file))?;
     let mut stmt = conn
         .prepare(
             "SELECT b.value FROM cursorDiskKV p
@@ -321,6 +377,7 @@ fn visit_messages(session: &Session, mut visit: impl FnMut(Message)) -> Option<(
             if let Some(s) = content.as_str() {
                 text.push(s.to_owned());
             }
+            let mut echoes = Vec::new();
             for part in content.as_array().into_iter().flatten() {
                 match part["type"].as_str() {
                     Some("text") => {
@@ -349,7 +406,7 @@ fn visit_messages(session: &Session, mut visit: impl FnMut(Message)) -> Option<(
                         }
                     }
                     Some("tool-result") if role == "tool" => {
-                        history_output |= part["toolCallId"]
+                        let echo = part["toolCallId"]
                             .as_str()
                             .is_some_and(|id| history_calls.contains(id));
                         let result = &part["result"];
@@ -365,10 +422,21 @@ fn visit_messages(session: &Session, mut visit: impl FnMut(Message)) -> Option<(
                         } else {
                             result.clone()
                         };
-                        text.push(tool_output_text(&output));
+                        let output = tool_output_text(&output);
+                        if indexing && echo {
+                            echoes.push(output);
+                        } else {
+                            history_output |= echo;
+                            text.push(output);
+                        }
                     }
                     _ => {}
                 }
+            }
+            // An echo-only message still occupies its original ordinal.
+            if !echoes.is_empty() && text.iter().all(|t| t.trim().is_empty()) {
+                history_output = true;
+                text = echoes;
             }
             text.join("\n")
         };
@@ -401,6 +469,31 @@ fn visit_messages(session: &Session, mut visit: impl FnMut(Message)) -> Option<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_require_a_quiet_wal_database_without_sidecars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("session.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE fixture(n); INSERT INTO fixture VALUES (42);",
+        )
+        .unwrap();
+        drop(conn);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let (copy, _dir) = closed_wal_snapshot(&db).unwrap();
+        assert_eq!(
+            copy.query_row("SELECT n FROM fixture", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            42
+        );
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let file = tmp.path().join(format!("session.sqlite{suffix}"));
+            fs::write(&file, b"pending").unwrap();
+            assert!(closed_wal_snapshot(&db).is_none());
+            fs::remove_file(file).unwrap();
+        }
+    }
 
     #[test]
     fn turn_time_reads_the_desktop_stamp_in_utc() {

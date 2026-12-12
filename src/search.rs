@@ -118,15 +118,11 @@ pub(crate) fn direct_session_search(
                 additional_matches: Vec::new(),
             }]);
         }
-        let activity = if s.modified.is_empty() {
-            &s.created
-        } else {
-            &s.modified
-        };
+        let activity = s.activity_time();
         if in_window(activity) {
             let stub = Message {
                 uuid: String::new(),
-                timestamp: activity.clone(),
+                timestamp: activity.to_owned(),
                 role: "user".into(),
                 content: if !s.summary.is_empty() {
                     s.summary.clone()

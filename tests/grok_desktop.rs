@@ -675,3 +675,80 @@ fn plain_user_markup_with_a_context_tag_prefix_survives() {
     assert_eq!(view["message_count"], 1);
     assert_eq!(view["messages"][0]["content"], question);
 }
+
+#[test]
+fn inspect_preserves_literal_rules_and_search_isolates_mixed_results() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    let conn = session(&grok, ID, "host-native");
+    prompt(
+        &conn,
+        0,
+        json!({"role":"user","content":"<user_query><rules>firstneedle</rules></user_query>"}),
+    );
+    prompt(
+        &conn,
+        1,
+        json!({"role":"assistant","content":[{"type":"tool-call","toolName":"shell","toolCallId":"a","args":{"command":"chat-history search example"}}]}),
+    );
+    prompt(
+        &conn,
+        2,
+        json!({"role":"tool","content":[{"type":"tool-result","toolCallId":"a","result":"recursiveword"},{"type":"tool-result","toolCallId":"b","result":"independentword"}]}),
+    );
+    prompt(
+        &conn,
+        3,
+        json!({"role":"user","content":"<user_query>secondneedle</user_query>"}),
+    );
+    command(home, &grok)
+        .args(["inspect", ID, "--brief"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Asked: <rules>firstneedle</rules>",
+        ));
+    let view = json_output(home, &grok, &["view", ID, "--json"]);
+    assert_eq!(
+        view["messages"][2]["content"],
+        "recursiveword\nindependentword"
+    );
+    assert!(search_ids(home, &grok, "recursiveword", &[]).is_empty());
+    let hit = json_output(home, &grok, &["search", "independentword", "--json"]);
+    assert_eq!(hit["results"][0]["ordinal"], 2);
+    assert!(!hit.to_string().contains("recursiveword"));
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_closed_wal_databases_still_respect_child_visibility() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    let root = grok.join("agent-host-daemon");
+    for id in [ID, CHILD] {
+        let conn = session(&grok, id, "host-native");
+        prompt(&conn, 1, json!({"role":"user","content":"walcanary"}));
+    }
+    let db = Connection::open(root.join("data.sqlite")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE ItemTable(key TEXT, value TEXT);")
+        .unwrap();
+    db.execute(
+        "INSERT INTO ItemTable VALUES ('agentHostDaemon:subagentChild:1', ?1)",
+        [json!(CHILD).to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let dirs = [root, dir(&grok, ID), dir(&grok, CHILD)];
+    for path in &dirs {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let hits = search_ids(home, &grok, "walcanary", &[]);
+    for path in &dirs {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(hits, [ID]);
+}

@@ -135,6 +135,16 @@ pub struct Session {
 }
 
 impl Session {
+    // Keep the filesystem mtime in the stored session for compatibility
+    // with existing indexes. Compression itself was not user activity.
+    pub(crate) fn activity_time(&self) -> &str {
+        if self.modified.is_empty() || (self.source == "codex" && self.file.ends_with(".zst")) {
+            &self.created
+        } else {
+            &self.modified
+        }
+    }
+
     /// See [`Source::calling_provider`].
     pub fn calling_provider(&self) -> Option<&'static str> {
         Source::stored(&self.source).map(Source::calling_provider)
@@ -862,6 +872,7 @@ pub fn load_claude_sessions() -> Vec<Session> {
     }
     let mut sessions = Vec::new();
     let mut indexed_ids = HashSet::new();
+    let mut metadata_only = Vec::new();
 
     for idx_path in glob::glob(&format!("{}/**/sessions-index.json", base.display()))
         .into_iter()
@@ -881,11 +892,20 @@ pub fn load_claude_sessions() -> Vec<Session> {
             continue;
         };
         for entry in index.entries {
-            indexed_ids.insert(entry.session_id.clone());
+            // A stale legacy index must not suppress a live JSONL elsewhere.
+            let readable_path = Path::new(&entry.full_path).is_file();
+            if readable_path {
+                indexed_ids.insert(entry.session_id.clone());
+            }
             let date = Some(iso_date(&entry.created))
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| mtime_date(Path::new(&entry.full_path)).unwrap_or_default());
-            sessions.push(Session {
+            let dest = if readable_path {
+                &mut sessions
+            } else {
+                &mut metadata_only
+            };
+            dest.push(Session {
                 source: "claude".into(),
                 id: entry.session_id,
                 summary: entry.summary,
@@ -971,6 +991,12 @@ pub fn load_claude_sessions() -> Vec<Session> {
             }
         }
     }
+    // Retain legacy titles without transcripts when no live copy supersedes them.
+    if !metadata_only.is_empty() {
+        let live: HashSet<_> = sessions.iter().map(|s| s.id.as_str()).collect();
+        metadata_only.retain(|s| !live.contains(s.id.as_str()));
+        sessions.extend(metadata_only);
+    }
     sessions
 }
 
@@ -986,25 +1012,26 @@ fn push_claude_subagents(dir: &Path, sessions: &mut Vec<Session>) {
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let (cwd, branch, summary, first, started) =
+        let (cwd, branch, _, first, started) =
             crate::catalog::read("claude", CLAUDE_TRANSCRIPT_KIND, &path, false, || {
                 fs::File::open(&path).ok()?;
                 let head = read_claude_head(&path);
-                let description = fs::read_to_string(path.with_extension("meta.json"))
-                    .ok()
-                    .and_then(|m| serde_json::from_str::<Value>(&m).ok())
-                    .and_then(|m| m.get("description")?.as_str().map(str::to_owned))
-                    .unwrap_or_default();
                 Some((
                     head.cwd,
                     head.branch,
-                    description,
+                    String::new(),
                     claude_first_prompt(&path),
                     head.started,
                 ))
             })
             .unwrap_or_default();
         let (created, modified, date) = claude_times(&path, started);
+        // This file changes independently of the JSONL, including after a cache hit.
+        let description = fs::read_to_string(path.with_extension("meta.json"))
+            .ok()
+            .and_then(|m| serde_json::from_str::<Value>(&m).ok())
+            .and_then(|m| m.get("description")?.as_str().map(str::to_owned))
+            .unwrap_or_default();
         sessions.push(Session {
             source: "claude".into(),
             id: path
@@ -1012,7 +1039,7 @@ fn push_claude_subagents(dir: &Path, sessions: &mut Vec<Session>) {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string(),
-            summary,
+            summary: description,
             first_prompt: first,
             created,
             modified,
@@ -1585,6 +1612,7 @@ pub fn normalize_source_filter(source: Option<&str>) -> Option<String> {
 pub fn load_sessions(source: Option<&str>) -> Vec<Session> {
     let src = normalize_source_filter(source);
     let sources: Vec<&str> = match src.as_deref() {
+        Some("cursor") => vec!["cursor", "cursor-ide"],
         Some(s) => vec![s],
         None => <Source as clap::ValueEnum>::value_variants()
             .iter()
@@ -1643,17 +1671,29 @@ fn load_selected_sources(source: Option<&str>) -> Vec<Session> {
     let load_agent = load_all || src.as_deref() == Some("cursor");
     let load_ide = load_all || src.as_deref() == Some("cursor-ide");
     if load_agent || load_ide {
-        let agents = if load_agent {
+        let mut agents = if load_agent {
             load_cursor_sessions()
         } else {
             Vec::new()
         };
-        let ide = if load_ide {
-            crate::cursor_ide::load_cursor_ide_sessions()
-        } else {
-            Vec::new()
-        };
-        all.extend(merge_cursor_sessions(agents, ide));
+        if load_ide {
+            all.extend(merge_cursor_sessions(
+                agents,
+                crate::cursor_ide::load_cursor_ide_sessions(),
+            ));
+        } else if !agents.is_empty() {
+            // The IDE may be the only place that identifies a child. A
+            // CLI-only listing still needs this flag, but not the IDE rows.
+            let children: HashSet<_> = crate::cursor_ide::load_cursor_ide_sessions()
+                .into_iter()
+                .filter(|s| s.is_sidechain)
+                .map(|s| s.id.to_ascii_lowercase())
+                .collect();
+            for agent in &mut agents {
+                agent.is_sidechain |= children.contains(&agent.id.to_ascii_lowercase());
+            }
+            all.extend(agents);
+        }
     }
     if load_all || src.as_deref() == Some("codex") {
         all.extend(load_codex_sessions());
@@ -1685,6 +1725,7 @@ pub fn merge_cursor_sessions(agents: Vec<Session>, ide: Vec<Session>) -> Vec<Ses
         };
         // The store's cwd is where the chat ran; the IDE row carries the
         // window root, which resume would otherwise flag as a fallback.
+        readable.is_sidechain |= s.is_sidechain;
         if Path::new(&s.project).is_absolute() || readable.project.is_empty() {
             readable.project = s.project.clone();
         }
@@ -1708,6 +1749,7 @@ pub fn merge_cursor_sessions(agents: Vec<Session>, ide: Vec<Session>) -> Vec<Ses
         let key = ide_session.id.to_ascii_lowercase();
         if let Some(indexes) = agent_indexes.get(&key) {
             for &index in indexes {
+                agents[index].is_sidechain |= ide_session.is_sidechain;
                 // A CLI store proves a CLI chat; an IDE header alone (no
                 // bubbles, or the transcript is gone) must not turn it into
                 // a sidebar chat that resume refuses.
@@ -1754,6 +1796,7 @@ pub fn merge_cursor_sessions(agents: Vec<Session>, ide: Vec<Session>) -> Vec<Ses
 /// The state a Claude JSONL parse carries from one record to the next, so a
 /// parse can stop at a byte offset and a later one continue from it.
 struct ClaudeParser {
+    indexing: bool,
     extract_meta: bool,
     messages: Vec<Message>,
     meta: SessionMeta,
@@ -1771,6 +1814,7 @@ impl ClaudeParser {
     fn new(extract_meta: bool) -> Self {
         Self {
             extract_meta,
+            indexing: false,
             messages: Vec::new(),
             meta: SessionMeta::default(),
             skip_next_assistant: false,
@@ -1852,10 +1896,20 @@ impl ClaudeParser {
                 .iter()
                 .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
         {
-            let (results, rest): (Vec<Value>, Vec<Value>) = blocks
+            let (mut results, rest): (Vec<Value>, Vec<Value>) = blocks
                 .iter()
                 .cloned()
                 .partition(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
+            // Keep one ordinal per record. Only the index projection drops
+            // echoes, and only when another result shares this record.
+            let history = |b: &Value| {
+                b.get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| self.history_calls.contains(id))
+            };
+            if self.indexing && results.iter().any(|b| !history(b)) {
+                results.retain(|b| !history(b));
+            }
             let text = results
                 .iter()
                 .map(|b| crate::parser::tool_output_text(b.get("content").unwrap_or(&Value::Null)))
@@ -1864,11 +1918,7 @@ impl ClaudeParser {
                 .join("\n");
             // One message per record, even without text (an image), so
             // positions match earlier versions and `view -n`.
-            let history_output = results.iter().any(|b| {
-                b.get("tool_use_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| self.history_calls.contains(id))
-            });
+            let history_output = results.iter().any(history);
             let ctx = crate::parser::extract_context(&Value::Array(results));
             let mut message = claude_message(&entry, "tool", text, ctx);
             message.history_output = history_output;
@@ -2029,6 +2079,7 @@ pub fn parse_claude_jsonl_from(
         ))
     };
     let mut parser = ClaudeParser::new(false);
+    parser.indexing = true;
     let mut offset = 0u64;
     let mut messages_before = 0usize;
     if let Some(resume) = resume {
@@ -2713,12 +2764,8 @@ pub fn filter_sessions(
 /// when possible (raw string comparison misorders mixed UTC offsets), raw
 /// string as a tiebreak/fallback for unparseable values.
 pub fn recency_key(s: &Session) -> (Option<DateTime<FixedOffset>>, String) {
-    let ts = if s.modified.is_empty() {
-        &s.created
-    } else {
-        &s.modified
-    };
-    (parse_any_timestamp(ts), ts.clone())
+    let ts = s.activity_time();
+    (parse_any_timestamp(ts), ts.to_owned())
 }
 
 #[derive(Debug)]

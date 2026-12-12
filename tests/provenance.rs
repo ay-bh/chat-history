@@ -811,3 +811,44 @@ fn a_changed_last_message_keeps_the_rows_before_it() {
         after[kept].1
     );
 }
+
+#[test]
+fn mixed_claude_results_keep_independent_output_at_its_original_ordinal() {
+    let tmp = TempDir::new().unwrap();
+    write_claude(
+        tmp.path(),
+        ID_A,
+        vec![
+            ("user", json!("lookup")),
+            ("assistant", tool_use("a", "chat-history search example")),
+            (
+                "user",
+                json!([
+                    tool_result("a", "recursiveword")[0],
+                    tool_result("b", "independentword")[0]
+                ]),
+            ),
+        ],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let view = stdout(&tmp, &["view", ID_A, "--plain"]);
+    assert!(view.contains("recursiveword") && view.contains("independentword"));
+    assert!(hits(&search(&tmp, "recursiveword")).is_empty());
+    assert_eq!(
+        hits(&search(&tmp, "independentword")),
+        vec![(ID_A.to_owned(), "tool".to_owned(), Some(2))]
+    );
+    // Simulate the old parser's omission and its still-valid byte offset.
+    let db = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+        UPDATE sessions SET fingerprint=json_remove(fingerprint,'$.split_results');
+        DELETE FROM messages WHERE ordinal=4;",
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(
+        hits(&search(&tmp, "independentword")),
+        vec![(ID_A.to_owned(), "tool".to_owned(), Some(2))]
+    );
+}
