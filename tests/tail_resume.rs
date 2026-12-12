@@ -81,7 +81,7 @@ fn search(tmp: &TempDir, query: &str) -> String {
 }
 
 fn stamp(tmp: &TempDir) -> Value {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     let raw: String = conn
         .query_row(
             "SELECT fingerprint FROM sessions WHERE key LIKE ?1",
@@ -93,7 +93,7 @@ fn stamp(tmp: &TempDir) -> Value {
 }
 
 fn stored_ids(tmp: &TempDir) -> Vec<i64> {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     let mut stmt = conn
         .prepare("SELECT id FROM messages WHERE session_key LIKE ?1 ORDER BY ordinal")
         .unwrap();
@@ -406,7 +406,7 @@ fn a_stamp_from_another_extraction_version_is_parsed_from_the_start() {
     assert!(!search(&tmp, "fulmarword").is_empty());
     let before = stored_ids(&tmp);
     {
-        let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+        let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
         conn.execute(
             "UPDATE sessions SET fingerprint = json_set(fingerprint, '$.version', 1) WHERE key LIKE ?1",
             [format!("[\"claude\",\"{ID}\"%")],

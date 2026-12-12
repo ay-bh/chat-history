@@ -57,7 +57,7 @@ fn search(tmp: &TempDir, query: &str) -> String {
 }
 
 fn pragma(tmp: &TempDir, name: &str) -> i64 {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
         .unwrap()
 }
@@ -80,7 +80,7 @@ fn maintain_gives_freed_pages_back_and_the_index_keeps_working() {
     assert!(!search(&tmp, "albatross").contains(ID_A), "removed");
     assert!(pragma(&tmp, "freelist_count") > 0, "pages were freed");
     assert!(
-        !tmp.path().join("cache/search-v3.db.maintained").exists(),
+        !tmp.path().join("cache/search-v4.db.maintained").exists(),
         "a small index is not compacted on its own"
     );
 
@@ -91,11 +91,11 @@ fn maintain_gives_freed_pages_back_and_the_index_keeps_working() {
         .success();
     assert_eq!(pragma(&tmp, "freelist_count"), 0, "space given back");
     assert!(
-        tmp.path().join("cache/search-v3.db.maintained").exists(),
+        tmp.path().join("cache/search-v4.db.maintained").exists(),
         "the run is recorded so it is not repeated for a day"
     );
     assert!(search(&tmp, "bittern").contains(ID_B), "still searchable");
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     conn.execute(
         "INSERT INTO passages_fts(passages_fts) VALUES ('integrity-check')",
         [],
@@ -110,7 +110,7 @@ fn a_failed_compaction_is_recorded_so_searches_do_not_retry_it_all_day() {
     thread::sleep(Duration::from_millis(2100));
     assert!(search(&tmp, "bittern").contains(ID_B), "indexed");
     // Another process holds the write lock for longer than maintenance waits.
-    let holder = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let holder = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let out = command(&tmp)
         .args(["maintain", "--cache-dir"])
@@ -119,9 +119,9 @@ fn a_failed_compaction_is_recorded_so_searches_do_not_retry_it_all_day() {
         .unwrap();
     assert!(!out.status.success(), "the VACUUM could not run");
     assert!(
-        tmp.path().join("cache/search-v3.db.maintained").exists(),
+        tmp.path().join("cache/search-v4.db.maintained").exists(),
         "the attempt is recorded, so the next searches do not start another"
     );
-    assert!(!tmp.path().join("cache/search-v3.db.maintaining").exists());
+    assert!(!tmp.path().join("cache/search-v4.db.maintaining").exists());
     holder.execute_batch("ROLLBACK").unwrap();
 }

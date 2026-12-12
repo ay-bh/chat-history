@@ -504,7 +504,7 @@ fn main() {
     } else {
         load_sessions(cli.source.map(Source::as_str))
     };
-    if std::env::var_os("CHAT_HISTORY_TRACE").is_some() {
+    if chat_history::cache_dir::trace_enabled() {
         eprintln!(
             "chat-history discovery sessions={} ms={}",
             sessions.len(),
@@ -611,7 +611,7 @@ fn main() {
             } else {
                 cache_dir
                     .filter(|p| !p.as_os_str().is_empty())
-                    .or_else(|| chat_history::cache_dir::prepare(search_index::INDEX_FILENAME))
+                    .or_else(search_index::prepare_cache)
             };
             let result = search_index::search_corpus(
                 search_corpus.as_deref().unwrap_or(&sessions),

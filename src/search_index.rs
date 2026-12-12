@@ -24,7 +24,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub type SearchError = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, SearchError>;
-pub const INDEX_FILENAME: &str = "search-v3.db";
+// v3 is still writable by clients that ignore profile ownership. Never
+// adopt, seed from or reclaim their shared database.
+pub const INDEX_FILENAME: &str = "search-v4.db";
 /// Earlier generations have another schema: v1 wrote full-text rows through
 /// an insert trigger, v2 had no tool-output column. An older binary sharing the
 /// directory would recreate its own schema, so they are not migrated in place:
@@ -130,39 +132,40 @@ pub struct Bm25Backend {
 
 // A project/source filter keeps corpus statistics. Switching provider
 // roots changes the corpus itself, so its term frequencies must be isolated.
-fn profile_roots() -> [(&'static str, PathBuf); 5] {
-    [
-        ("claude", crate::session::claude_projects_dir()),
-        ("codex", crate::session::codex_home()),
-        (
-            "cursor",
-            crate::session::user_home()
-                .unwrap_or_default()
-                .join(".cursor"),
-        ),
-        ("cursor-ide", crate::cursor_ide::cursor_user_dir()),
-        (
-            "grok-desktop",
-            crate::agent_host::grok_home().unwrap_or_default(),
-        ),
-    ]
-}
-
 fn profile_id() -> String {
     let mut hash = blake3::Hasher::new();
-    for (_, root) in profile_roots() {
+    for root in [
+        crate::session::claude_projects_dir(),
+        crate::session::codex_home(),
+        crate::session::user_home()
+            .unwrap_or_default()
+            .join(".cursor"),
+        crate::cursor_ide::cursor_user_dir(),
+        crate::agent_host::grok_home().unwrap_or_default(),
+    ] {
+        // Remove redundant separators and trailing slashes without resolving
+        // symlinks or collapsing ".." through them.
         let root = std::path::absolute(&root).unwrap_or(root);
-        hash.update(root.as_os_str().as_encoded_bytes())
+        let normalized: PathBuf = root.components().collect();
+        hash.update(normalized.as_os_str().as_encoded_bytes())
             .update(&[0]);
     }
     hash.finalize().to_hex()[..32].to_owned()
 }
 
-// First use binds the existing index to its original profile. A single
-// SQLite transaction resolves competing first writers. When an older shared
-// index still holds another profile's files, leave it available for the old
-// binary and start clean in a profile-specific directory.
-fn owns_index(conn: &Connection, profile: &str, corpus: &[Session]) -> Result<bool> {
+fn profile_dir(profile: &str) -> String {
+    format!("profile-{profile}")
+}
+
+/// When a sandbox needs a temporary copy, prefer this profile's existing
+/// subdirectory over a root index that belongs to another profile.
+pub fn prepare_cache() -> Option<PathBuf> {
+    crate::cache_dir::prepare_profile(INDEX_FILENAME, &profile_dir(&profile_id()))
+}
+
+// All writers of this generation honor the same first-writer binding.
+// Keep the warm path read-only so searches can share a busy index.
+fn owns_index(conn: &Connection, profile: &str) -> Result<bool> {
     let bound: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='index_profile')",
         [],
@@ -171,35 +174,9 @@ fn owns_index(conn: &Connection, profile: &str, corpus: &[Session]) -> Result<bo
     if !bound {
         let tx = begin_immediate(conn)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS index_profile (id INTEGER PRIMARY KEY, profile TEXT NOT NULL)")?;
-        let roots = profile_roots();
-        let live: HashSet<_> = corpus.iter().map(|s| s.file.as_str()).collect();
-        let mut owner = profile;
-        {
-            let mut stmt = tx.prepare("SELECT key FROM sessions")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let Ok((source, _, file)) =
-                    serde_json::from_str::<(String, String, String)>(row.get_ref(0)?.as_str()?)
-                else {
-                    continue;
-                };
-                // Hooks may legitimately register a Cursor file anywhere.
-                if !file.is_empty()
-                    && source != "cursor"
-                    && !live.contains(file.as_str())
-                    && roots
-                        .iter()
-                        .any(|(name, root)| *name == source && !Path::new(&file).starts_with(root))
-                    && Path::new(&file).is_file()
-                {
-                    owner = "legacy";
-                    break;
-                }
-            }
-        }
         tx.execute(
             "INSERT OR IGNORE INTO index_profile VALUES (1, ?1)",
-            [owner],
+            [profile],
         )?;
         tx.commit()?;
     }
@@ -414,7 +391,7 @@ fn sync_corpus(
             eprint!("{line}");
         }
     });
-    if std::env::var_os("CHAT_HISTORY_TRACE").is_some()
+    if crate::cache_dir::trace_enabled()
         && let Ok(stats) = &result
     {
         eprintln!(
@@ -434,7 +411,7 @@ fn memory_search(
     rebuild: bool,
     progress: &mut Progress,
 ) -> Result<Vec<SearchResult>> {
-    if std::env::var_os("CHAT_HISTORY_TRACE").is_some() {
+    if crate::cache_dir::trace_enabled() {
         eprintln!("chat-history cache=memory");
     }
     let mut backend = Bm25Backend::open(None)?;
@@ -484,7 +461,7 @@ pub fn search_corpus(
         return memory_search(corpus, request, rebuild, &mut progress);
     };
     let profile = profile_id();
-    let separate = dir.join(format!("profile-{profile}"));
+    let separate = dir.join(profile_dir(&profile));
     let mut dir = if separate.join(INDEX_FILENAME).is_file() {
         separate.as_path()
     } else {
@@ -509,7 +486,7 @@ pub fn search_corpus(
                 return memory_search(corpus, request, rebuild, &mut progress);
             }
         };
-        match owns_index(&backend.conn, &profile, corpus) {
+        match owns_index(&backend.conn, &profile) {
             Ok(true) => {}
             Ok(false) if dir != separate => {
                 dir = &separate;
@@ -520,7 +497,7 @@ pub fn search_corpus(
                 return memory_search(corpus, request, rebuild, &mut progress);
             }
         }
-        if std::env::var_os("CHAT_HISTORY_TRACE").is_some() {
+        if crate::cache_dir::trace_enabled() {
             let path_id = blake3::hash(dir.as_os_str().as_encoded_bytes()).to_hex();
             eprintln!(
                 "chat-history cache=disk id={} profile={} selected={}",
@@ -1041,7 +1018,7 @@ impl Bm25Backend {
             gone
         };
         let todo: Vec<usize> = (0..corpus.len()).filter(|&i| plan[i].2).collect();
-        if std::env::var_os("CHAT_HISTORY_TRACE").is_some() {
+        if crate::cache_dir::trace_enabled() {
             let new = plan
                 .iter()
                 .filter(|(key, _, _)| !existing.contains_key(key))
