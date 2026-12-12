@@ -1082,3 +1082,64 @@ fn resume_explains_a_resolved_cursor_agent_that_fails_to_launch() {
         .code(1)
         .stderr(predicate::str::contains("Cursor Agent CLI on PATH"));
 }
+
+#[test]
+fn ide_child_classification_survives_merging_into_a_transcript() {
+    let tmp = TempDir::new().unwrap();
+    transcript(&tmp, true);
+    ide_db_with_bubble(&tmp, true);
+    rusqlite::Connection::open(tmp.path().join("cursor-user/globalStorage/state.vscdb"))
+        .unwrap()
+        .execute("UPDATE composerHeaders SET isSubagent=1", [])
+        .unwrap();
+    for source in [
+        &[][..],
+        &["--source", "cursor"],
+        &["--source", "cursor-ide"],
+    ] {
+        command(&tmp)
+            .args(source)
+            .arg("-v")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID).not());
+        command(&tmp)
+            .args(source)
+            .args(["search", "uniquecache", "--json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID).not());
+        command(&tmp)
+            .args(source)
+            .args(["search", "uniquecache", "--json", "--sidechains"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID));
+    }
+}
+
+#[test]
+fn ide_listing_honors_child_flags_from_the_agent_store() {
+    let tmp = TempDir::new().unwrap();
+    let store = cli_store(&tmp, true);
+    let path = store.join("meta.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    meta["isSubagent"] = json!(true);
+    fs::write(path, meta.to_string()).unwrap();
+    ide_db_with_bubble(&tmp, true);
+    for args in [&["-v"][..], &["search", "uniquecache", "--json"]] {
+        command(&tmp)
+            .args(["--source", "cursor-ide"])
+            .args(args)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID).not());
+        command(&tmp)
+            .args(["--source", "cursor-ide"])
+            .args(args)
+            .arg("--sidechains")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID));
+    }
+}

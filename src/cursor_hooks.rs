@@ -195,9 +195,13 @@ fn merge_records(sessions: &mut Vec<Session>, records: Vec<HookRecord>) {
         let mut summary = String::new();
         let mut created = String::new();
         let mut project = root_for("");
+        let mut child = false;
         sessions.retain(|s| {
             let superseded =
                 s.is_cursor_store_only() && s.id.eq_ignore_ascii_case(&record.conversation_id);
+            if s.id.eq_ignore_ascii_case(&record.conversation_id) {
+                child |= s.is_sidechain;
+            }
             if superseded {
                 summary = s.summary.clone();
                 created = s.created.clone();
@@ -229,10 +233,11 @@ fn merge_records(sessions: &mut Vec<Session>, records: Vec<HookRecord>) {
             messages: 0,
             branch: String::new(),
             project,
-            is_sidechain: path
-                .parent()
-                .and_then(|d| d.file_name())
-                .is_some_and(|d| d == "subagents"),
+            is_sidechain: child
+                || path
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|d| d == "subagents"),
             file: path.to_string_lossy().into_owned(),
             also_ide: false,
         });
