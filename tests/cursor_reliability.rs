@@ -82,9 +82,11 @@ fn resume_keeps_the_resolved_workspace_when_stores_change() {
         // Deterministically simulate the original store disappearing after
         // command resolution, before the working directory is consumed.
         fs::remove_file(root.join(format!(".cursor/chats/workspace-hash/{ID}/store.db"))).unwrap();
-        let ResumeAction::Exec { args, workdir, .. } = action else {
+        let ResumeAction::Exec { bin, args, workdir } = action else {
             panic!("expected exec")
         };
+        let bin: String = bin;
+        assert_eq!(Path::new(&bin), root.join("bin/agent"));
         assert_eq!(args.last().unwrap(), root.to_str().unwrap());
         assert_eq!(workdir, Some(root));
         return;
@@ -101,7 +103,7 @@ fn resume_keeps_the_resolved_workspace_when_stores_change() {
         ])
         .env(CHILD, tmp.path())
         .env("HOME", tmp.path())
-        .env("PATH", "")
+        .env("PATH", agent_shim(&tmp))
         .assert()
         .success();
 }
@@ -921,6 +923,44 @@ fn resume_with_path(tmp: &TempDir, bin: &Path) -> Command {
     let mut cmd = command(tmp);
     cmd.env("PATH", bin).args(["resume", ID]);
     cmd
+}
+
+// APFS requires valid UTF-8 in filenames.
+#[cfg(target_os = "linux")]
+#[test]
+fn resume_preserves_non_utf8_launcher_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let bin = tmp.path().join(std::ffi::OsStr::from_bytes(b"bin-\xff"));
+    fs::create_dir(&bin).unwrap();
+    write_executable(&bin.join("cursor-agent"), "#!/bin/sh\necho CURSOR\n");
+    resume_with_path(&tmp, &bin)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("CURSOR"));
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_cursor_agent_does_not_retry_path_in_the_workspace() {
+    let tmp = TempDir::new().unwrap();
+    cli_store(&tmp, true);
+    let launch = tmp.path().join("launch");
+    fs::create_dir_all(launch.join("bin")).unwrap();
+    fs::create_dir(tmp.path().join("bin")).unwrap();
+    write_executable(
+        &tmp.path().join("bin/cursor-agent"),
+        "#!/bin/sh\necho WRONG-WORKSPACE\nexit 42\n",
+    );
+    command(&tmp)
+        .current_dir(launch)
+        .env("PATH", "bin")
+        .args(["resume", ID])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("WRONG-WORKSPACE").not())
+        .stderr(predicate::str::contains("Cursor Agent CLI on PATH"));
 }
 
 #[cfg(unix)]

@@ -403,9 +403,9 @@ pub fn copy_session_to_dir(session: &Session, target_dir: &Path) -> std::io::Res
 
 /// How to resume a session in its original tool.
 #[derive(Debug, PartialEq, Eq)]
-pub enum ResumeAction {
+pub enum ResumeAction<Bin = String> {
     Exec {
-        bin: std::ffi::OsString,
+        bin: Bin,
         args: Vec<String>,
         workdir: Option<PathBuf>,
     },
@@ -414,29 +414,50 @@ pub enum ResumeAction {
     },
 }
 
+/// String-based API for callers that can only launch UTF-8 paths.
+/// Use [`resolve_resume`] to distinguish a missing launcher from a missing store.
+pub fn resume_command(session: &Session) -> Option<ResumeAction> {
+    match resolve_resume(session).ok()? {
+        ResumeAction::Exec { bin, args, workdir } => Some(ResumeAction::Exec {
+            bin: bin.into_string().ok()?,
+            args,
+            workdir,
+        }),
+        ResumeAction::Print { cmdline } => Some(ResumeAction::Print { cmdline }),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResumeError {
+    Unavailable,
+    MissingCursorAgent,
+}
+
 /// Resolve binary, args, and working directory once for this invocation.
 /// Prefer the named Cursor CLI. Never exec `cursor agent`
 /// (that launcher can download the CLI as a side effect).
-pub fn resume_command(session: &Session) -> Option<ResumeAction> {
-    match session.source.as_str() {
-        "codex" => Some(ResumeAction::Exec {
+/// Returns the native path for the CLI, or a reason why the session cannot launch.
+pub fn resolve_resume(session: &Session) -> Result<ResumeAction<std::ffi::OsString>, ResumeError> {
+    Ok(match session.source.as_str() {
+        "codex" => ResumeAction::Exec {
             bin: "codex".into(),
             // Codex knows a continuation page by its thread.
             args: vec!["resume".into(), thread_id(session)],
             workdir: existing_absolute_dir(&session.project),
-        }),
-        "claude" => Some(ResumeAction::Exec {
+        },
+        "claude" => ResumeAction::Exec {
             bin: "claude".into(),
             // A subagent reopens as the session that ran it.
             args: vec!["--resume".into(), thread_id(session)],
             workdir: existing_absolute_dir(&session.project),
-        }),
+        },
         // A cursor-ide row can still be a CLI chat the IDE indexes (or a
         // CLI chat whose transcript is gone): the store decides, not the tag.
         "cursor" | "cursor-ide" => {
             // Only chats the Agent CLI itself stored can be resumed, and only
             // from their own workspace; anything else would start a blank chat.
-            let cwd = crate::cursor_cli::resume_workspace(session)?;
+            let cwd =
+                crate::cursor_cli::resume_workspace(session).ok_or(ResumeError::Unavailable)?;
             let bin = executables_on_path("cursor-agent")
                 .next()
                 .or_else(|| executables_on_path("agent").find(|path| !is_grok_launcher(path)));
@@ -452,20 +473,20 @@ pub fn resume_command(session: &Session) -> Option<ResumeAction> {
                     .map(|s| shell_quote(s))
                     .collect::<Vec<_>>()
                     .join(" ");
-                return Some(ResumeAction::Print {
+                return Ok(ResumeAction::Print {
                     cmdline: format!("cursor agent {quoted}"),
                 });
             }
-            Some(ResumeAction::Exec {
-                bin: bin
-                    .map(PathBuf::into_os_string)
-                    .unwrap_or_else(|| "cursor-agent".into()),
+            // A bare name would search relative PATH entries again after chdir.
+            let bin = bin.ok_or(ResumeError::MissingCursorAgent)?;
+            ResumeAction::Exec {
+                bin: bin.into_os_string(),
                 args,
                 workdir: Some(cwd),
-            })
+            }
         }
-        _ => None,
-    }
+        _ => return Err(ResumeError::Unavailable),
+    })
 }
 
 /// Quote one argument for copy-paste into a POSIX shell.
