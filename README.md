@@ -189,6 +189,12 @@ Cursor Agent chats found in both transcript and IDE data are shown once as `curs
 
 chat-history reads the transcripts the agents keep; it does not archive them. **Claude Code deletes CLI session transcripts 30 days after their last activity by default**, and they then disappear from chat-history too. To keep them, raise the limit in `~/.claude/settings.json`, for example `"cleanupPeriodDays": 3650`. Codex and Cursor keep their history until you delete it (Codex compresses older sessions, which chat-history reads).
 
+### Diagnosing search refreshes
+
+Set CHAT_HISTORY_TRACE=1 for aggregate discovery and sync timings on stderr. The trace distinguishes disk and memory, reports a hashed directory ID and profile ID, and counts new, deferred, reparsed, restamped and removed sessions. Restamping updates metadata without replacing the indexed messages. The trace omits queries, paths and transcript text.
+
+Changing provider roots can change BM25 rankings. The first profile uses the original index location. Additional profiles get separate profile subdirectories under the selected cache. A legacy index with files from multiple roots is preserved and a clean profile index is built on first search.
+
 ### Metadata cache
 
 Session discovery caches titles, first-prompt previews, and other extracted metadata from unchanged sources in `~/.chat-history/cache/catalog-v1.db`. This metadata cache does not store transcripts. BM25 uses a separate, disposable `search-v3.db` containing message text and full-text postings; it refreshes only changed sessions. Search results themselves are not cached. Discovery and workspace/store checks remain live, so added or deleted transcripts still appear immediately. On one local profile, a warm Claude extraction fell from about 300ms to 10ms.

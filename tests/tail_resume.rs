@@ -434,3 +434,46 @@ fn a_stamp_from_another_extraction_version_is_parsed_from_the_start() {
         "restamped with the current version"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn metadata_churn_only_restamps_verified_small_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let path = write(
+        &tmp,
+        &[
+            ("user", json!("question")),
+            ("assistant", json!("dunlinone")),
+        ],
+    );
+    thread::sleep(QUIET);
+    assert!(search(&tmp, "dunlinone").contains(ID));
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode ^ 0o200)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    thread::sleep(QUIET);
+    let result = command(&tmp)
+        .env("CHAT_HISTORY_TRACE", "1")
+        .args(["search", "dunlinone", "--json"])
+        .output()
+        .unwrap();
+    let trace = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        trace.contains("parse=0 restamp=1") && trace.contains("updated=0"),
+        "{trace}"
+    );
+    assert!(!trace.contains("dunlinone") && !trace.contains(tmp.path().to_str().unwrap()));
+    let old = fs::metadata(&path).unwrap().modified().unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("dunlinone", "dunlintwo")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    thread::sleep(QUIET);
+    assert!(search(&tmp, "dunlintwo").contains(ID));
+    assert!(!search(&tmp, "dunlinone").contains(ID));
+}

@@ -1959,3 +1959,45 @@ fn a_locked_cursor_database_keeps_its_indexed_messages() {
     assert!(!search(&mut index, &corpus, "lockedbefore", 10).is_empty());
     assert!(!search(&mut index, &corpus, "lockedafter", 10).is_empty());
 }
+
+#[test]
+fn a_shared_cache_keeps_provider_profiles_ranked_independently() {
+    let tmp = TempDir::new().unwrap();
+    for profile in ["a", "b"] {
+        let dir = tmp.path().join(profile).join("projects/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let terms = if profile == "a" {
+            vec!["albatross", "kestrel", "kestrel", "other", "other", "other"]
+        } else {
+            vec!["albatross"; 20]
+        };
+        for (n, term) in terms.iter().enumerate() {
+            write_messages(
+                &dir.join(format!("{profile}0000000-2222-4333-8444-{n:012}.jsonl")),
+                &[&format!("investigate the {term} today")],
+            );
+        }
+    }
+    let run = |profile: &str, extra: &[&str]| {
+        let result = command(&tmp)
+            .env("CLAUDE_CONFIG_DIR", tmp.path().join(profile))
+            .args(["search", "albatross kestrel", "--json", "--limit", "2"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(json["count"], 2);
+        json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["session_id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let baseline = run("a", &["--no-cache"]);
+    assert_eq!(run("a", &[]), baseline);
+    assert_ne!(run("b", &[]), baseline);
+    assert_eq!(run("a", &[]), baseline);
+    assert_eq!(run("a", &["--rebuild-index"]), baseline);
+}

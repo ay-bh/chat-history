@@ -49,6 +49,15 @@ pub fn resolve() -> Option<&'static Resolved> {
                     resolve_with(&home, false, &fallback_roots())
                 }
             };
+            if std::env::var_os("CHAT_HISTORY_TRACE").is_some() {
+                let kind = match resolved.as_ref().map(|r| &r.kind) {
+                    Some(Kind::Explicit) => "explicit",
+                    Some(Kind::Fallback { .. }) => "fallback",
+                    Some(Kind::Default) => "default",
+                    None => "unavailable",
+                };
+                eprintln!("chat-history cache_root={kind}");
+            }
             if let Some(Resolved {
                 dir,
                 kind: Kind::Fallback {
