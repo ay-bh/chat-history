@@ -690,7 +690,6 @@ fn main() {
             chat_history::parser::keep_whole_tool_output();
             let messages = transcript_messages(session);
             let opts = display::ViewOptions {
-                verbatim_user_text: session.source == "grok-desktop",
                 around,
                 context,
                 grep,
@@ -705,7 +704,9 @@ fn main() {
                 std::process::exit(1);
             }
             if let Some(pattern) = &opts.grep
-                && opts.matches(&messages).is_empty()
+                && opts
+                    .matches_for_source(&messages, &session.source)
+                    .is_empty()
             {
                 eprintln!(
                     "No messages match {} in this transcript ({} messages).",
@@ -736,20 +737,20 @@ fn main() {
         }
         Some(Commands::Resume { session_id }) => {
             let session = resolve_session_or_exit(&sessions, &session_id);
+            if session.source == "grok-desktop" {
+                eprintln!(
+                    "Open the Agents Window in Grok Build to resume this chat.\nTitle: {}\nWorkspace: {}\nSession ID: {}",
+                    display::tty(&session.summary),
+                    display::tty(&session.project),
+                    display::tty(&session.id)
+                );
+                std::process::exit(1);
+            }
             // A CLI store wins even when the IDE also indexes the chat; the
             // sidebar hint is for chats no store can reopen.
             let action = match session::resume_command(session) {
                 Some(a) => a,
-                None if session.source == "grok-desktop" => {
-                    eprintln!(
-                        "Open the Agents Window in Grok Build to resume this chat.\nTitle: {}\nWorkspace: {}\nSession ID: {}",
-                        display::tty(&session.summary),
-                        display::tty(&session.project),
-                        display::tty(&session.id)
-                    );
-                    std::process::exit(1);
-                }
-                None if session.is_cursor() => {
+                None if session.source.starts_with("cursor") => {
                     // Two independent decisions: which stderr line explains
                     // the missing or unusable store, and whether the sidebar
                     // pointer follows (IDE-indexed chats, and chats with no

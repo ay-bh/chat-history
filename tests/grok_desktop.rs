@@ -570,3 +570,108 @@ fn mcp_context_alone_is_neither_shown_nor_searchable() {
     assert_eq!(v["message_count"], 0);
     assert!(search_ids(home, &grok, "contextcanary", &[]).is_empty());
 }
+
+#[test]
+fn unreadable_child_registry_keeps_chats_out_of_default_results_until_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    for id in [ID, CHILD] {
+        let conn = session(&grok, id, "host-native");
+        prompt(&conn, 0, json!({"role":"user","content":"registrycanary"}));
+    }
+    let registry = grok.join("agent-host-daemon/data.sqlite");
+    let conn = Connection::open(&registry).unwrap();
+    conn.execute_batch(
+        "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;
+         CREATE TABLE ItemTable(key TEXT PRIMARY KEY,value BLOB);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ItemTable VALUES (?1,?2)",
+        params![
+            format!("agentHostDaemon:subagentChild:{ID}:call"),
+            json!(CHILD).to_string()
+        ],
+    )
+    .unwrap();
+
+    command(home, &grok)
+        .args(["--source", "grok-desktop", "-v"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("--sidechains"))
+        .stdout(predicate::str::contains("No sessions found"));
+    assert!(search_ids(home, &grok, "registrycanary", &[]).is_empty());
+    let both = json_output(
+        home,
+        &grok,
+        &["search", "registrycanary", "--sidechains", "--json"],
+    );
+    assert_eq!(both["count"], 2);
+    drop(conn);
+    assert_eq!(search_ids(home, &grok, "registrycanary", &[]), [ID]);
+
+    // A malformed record must not be cached as a valid empty child set.
+    let conn = Connection::open(&registry).unwrap();
+    conn.execute("UPDATE ItemTable SET value = 'invalid'", [])
+        .unwrap();
+    assert!(search_ids(home, &grok, "registrycanary", &[]).is_empty());
+}
+
+#[test]
+fn nested_rules_do_not_become_user_text_or_search_hits() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    let conn = session(&grok, ID, "host-native");
+    let question = "Explain <rules>typedcanary</rules>.";
+    prompt(
+        &conn,
+        0,
+        json!({"role":"user","content":format!(
+            "<rules>before <rules source=\"example\">inner</rules> injectedcanary</rules>\n<user_query>{question}</user_query>"
+        )}),
+    );
+    prompt(
+        &conn,
+        1,
+        json!({"role":"user","content":"<rules><rules>example</rules> injectedcanary</rules>"}),
+    );
+    prompt(
+        &conn,
+        2,
+        json!({"role":"user","content":"<rules><rules>example</rules> injectedcanary"}),
+    );
+    let view = json_output(home, &grok, &["view", ID, "--json"]);
+    assert_eq!(view["messages"][0]["content"], question);
+    assert_eq!(view["message_count"], 1);
+    assert!(search_ids(home, &grok, "injectedcanary", &[]).is_empty());
+    assert_eq!(search_ids(home, &grok, "typedcanary", &[]), [ID]);
+    command(home, &grok)
+        .args(["export", ID])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains(question)
+                .and(predicate::str::contains("injectedcanary").not()),
+        );
+}
+
+#[test]
+fn plain_user_markup_with_a_context_tag_prefix_survives() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    let conn = session(&grok, ID, "host-native");
+    let question = "<skills>drawing</skills> is this valid XML?";
+    prompt(
+        &conn,
+        0,
+        json!({"role":"user","content":"<skill name=\"example\">injected</skill>"}),
+    );
+    prompt(&conn, 1, json!({"role":"user","content":question}));
+    let view = json_output(home, &grok, &["view", ID, "--json"]);
+    assert_eq!(view["message_count"], 1);
+    assert_eq!(view["messages"][0]["content"], question);
+}

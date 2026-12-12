@@ -788,7 +788,7 @@ pub fn print_transcript(
         );
         return;
     }
-    for slot in opts.slots(messages) {
+    for slot in opts.slots_for_source(messages, &session.source) {
         let Slot::Message(ordinal) = slot else {
             println!("  {}…{}\n", c!("dim"), c!("reset"));
             continue;
@@ -809,7 +809,7 @@ pub fn print_transcript(
                 c!("reset")
             );
         }
-        let text = tty(&opts.clip(&view_text(msg, opts.verbatim_user_text)));
+        let text = tty(&opts.clip(&view_text(msg, &session.source)));
         for line in text.lines() {
             println!("  {line}");
         }
@@ -822,7 +822,7 @@ pub fn print_transcript(
 /// means messages were skipped. `truncated` marks content cut by --max-chars.
 pub fn print_view_json(messages: &[Message], session: &Session, opts: &ViewOptions) {
     let selected: Vec<serde_json::Value> = opts
-        .slots(messages)
+        .slots_for_source(messages, &session.source)
         .into_iter()
         .filter_map(|slot| match slot {
             Slot::Message(ordinal) => Some(ordinal),
@@ -830,7 +830,7 @@ pub fn print_view_json(messages: &[Message], session: &Session, opts: &ViewOptio
         })
         .map(|ordinal| {
             let msg = &messages[ordinal];
-            let text = view_text(msg, opts.verbatim_user_text);
+            let text = view_text(msg, &session.source);
             let content = opts.clip(&text);
             serde_json::json!({
                 "ordinal": ordinal,
@@ -853,11 +853,11 @@ pub fn print_view_json(messages: &[Message], session: &Session, opts: &ViewOptio
 }
 
 pub fn print_plain(messages: &[Message], opts: &ViewOptions) {
-    print_plain_for_source(messages, opts, "");
+    print_plain_for_source(messages, opts, "claude");
 }
 
 pub fn print_plain_for_source(messages: &[Message], opts: &ViewOptions, source: &str) {
-    for slot in opts.slots(messages) {
+    for slot in opts.slots_for_source(messages, source) {
         let Slot::Message(ordinal) = slot else {
             println!("…\n");
             continue;
@@ -869,7 +869,7 @@ pub fn print_plain_for_source(messages: &[Message], opts: &ViewOptions, source: 
             "assistant" if source == "claude" => "Claude",
             _ => "Assistant",
         };
-        let text = tty(&opts.clip(&view_text(msg, opts.verbatim_user_text)));
+        let text = tty(&opts.clip(&view_text(msg, source)));
         if opts.numbered() {
             // A numbered view accounts for every ordinal: `…` alone marks
             // skipped messages, so an empty one is shown, not dropped.
@@ -895,8 +895,9 @@ fn empty_stub(msg: &Message) -> String {
 }
 
 /// The text `view` shows for a message (and `--grep` matches against).
-fn view_text(msg: &Message, verbatim_user_text: bool) -> String {
-    if msg.role == "user" && !verbatim_user_text {
+fn view_text(msg: &Message, source: &str) -> String {
+    // The desktop reader has already removed the surrounding context.
+    if msg.role == "user" && source != "grok-desktop" {
         clean_prompt(&msg.content)
     } else {
         msg.content.clone()
@@ -908,8 +909,6 @@ fn view_text(msg: &Message, verbatim_user_text: bool) -> String {
 /// bounded slice around a hit instead of piping the whole transcript.
 #[derive(Default)]
 pub struct ViewOptions {
-    /// The source reader already removed the harness envelope.
-    pub verbatim_user_text: bool,
     pub around: Option<usize>,
     /// Messages on each side; defaults to 2 for --around and 0 for --grep.
     pub context: Option<usize>,
@@ -960,6 +959,10 @@ impl ViewOptions {
     }
 
     pub fn slots(&self, messages: &[Message]) -> Vec<Slot> {
+        self.slots_for_source(messages, "")
+    }
+
+    fn slots_for_source(&self, messages: &[Message], source: &str) -> Vec<Slot> {
         let context = self
             .context
             .unwrap_or(if self.around.is_some() { 2 } else { 0 });
@@ -991,7 +994,7 @@ impl ViewOptions {
             picked
         } else if self.grep.is_some() {
             let mut matches: Vec<usize> = self
-                .matches(messages)
+                .matches_for_source(messages, source)
                 .into_iter()
                 .filter_map(|i| pool.binary_search(&i).ok())
                 .collect();
@@ -1032,12 +1035,17 @@ impl ViewOptions {
 
     /// Ordinals of the selected messages --grep matches.
     pub fn matches(&self, messages: &[Message]) -> Vec<usize> {
+        self.matches_for_source(messages, "")
+    }
+
+    /// Match the same source-specific text that view will print.
+    pub fn matches_for_source(&self, messages: &[Message], source: &str) -> Vec<usize> {
         let Some(pattern) = &self.grep else {
             return Vec::new();
         };
         self.selected(messages)
             .into_iter()
-            .filter(|&i| pattern.is_match(&view_text(&messages[i], self.verbatim_user_text)))
+            .filter(|&i| pattern.is_match(&view_text(&messages[i], source)))
             .collect()
     }
 
@@ -1130,7 +1138,7 @@ pub fn export_transcript(messages: &[Message], session: &Session, out_path: Opti
     lines.push(format!("- **Session ID:** {}\n\n---\n", session.id));
     for msg in messages {
         let role = role_style(&msg.role).1;
-        let text = view_text(msg, session.source == "grok-desktop");
+        let text = view_text(msg, &session.source);
         lines.push(format!("## {role}\n\n{text}\n"));
     }
     let content = lines.join("\n");

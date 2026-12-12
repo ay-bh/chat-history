@@ -2,7 +2,8 @@
 use crate::catalog;
 use crate::cursor_ide::open_ro;
 use crate::parser::{
-    STRIP_TAGS, error_lines, is_contextual_user_fragment, is_history_command, tool_output_text,
+    CONTEXT_TAGS, STRIP_TAGS, error_lines, is_agents_md_instructions, is_history_command,
+    tool_output_text,
 };
 use crate::session::{Message, Session, Source, iso_date, ms_to_iso, user_home};
 use chrono::{FixedOffset, NaiveDateTime, SecondsFormat, Utc};
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 const SOURCE: &str = Source::GrokDesktop.as_str();
 /// Invalidates both cached summaries and indexed messages when decoding changes.
-pub(crate) const PROMPT_VERSION: &str = "desktop-prompts-v3";
+pub(crate) const PROMPT_VERSION: &str = "desktop-prompts-v4";
 
 fn grok_home() -> Option<PathBuf> {
     std::env::var_os("GROK_HOME")
@@ -38,19 +39,17 @@ struct Metadata {
 
 fn child_ids(root: &Path) -> Option<HashSet<String>> {
     let path = root.join("data.sqlite");
-    if !path.exists() {
+    if !path.try_exists().ok()? {
         return Some(HashSet::new());
     }
-    catalog::read(SOURCE, "children-v1", &path, true, || {
+    catalog::read(SOURCE, "children-v2", &path, true, || {
         let conn = open_ro(&path)?;
         let mut stmt = conn.prepare("SELECT value FROM ItemTable WHERE key >= 'agentHostDaemon:subagentChild:' AND key < 'agentHostDaemon:subagentChild;'").ok()?;
         let mut rows = stmt.query([]).ok()?;
         let mut ids = HashSet::new();
         while let Some(row) = rows.next().ok()? {
-            if let Ok(id) = serde_json::from_slice::<String>(row.get_ref(0).ok()?.as_bytes().ok()?)
-            {
-                ids.insert(id);
-            }
+            let value = row.get_ref(0).ok()?.as_bytes().ok()?;
+            ids.insert(serde_json::from_slice::<String>(value).ok()?);
         }
         Some(ids)
     })
@@ -63,7 +62,12 @@ pub(crate) fn native_sessions() -> Vec<Session> {
     let Ok(dirs) = fs::read_dir(root.join("sessions")) else {
         return vec![];
     };
-    let children = child_ids(&root).unwrap_or_default();
+    let children = child_ids(&root);
+    if children.is_none() {
+        eprintln!(
+            "Warning: could not read Grok Build subagent records. Desktop chats are hidden unless --sidechains is set."
+        );
+    }
     dirs.flatten()
         .filter_map(|dir| {
             let path = dir.path();
@@ -96,7 +100,10 @@ pub(crate) fn native_sessions() -> Vec<Session> {
                 }),
                 created,
                 modified,
-                is_sidechain: children.contains(&meta.session_id),
+                // Unclassified chats must also require explicit --sidechains.
+                is_sidechain: children
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&meta.session_id)),
                 id: meta.session_id,
                 summary: meta.title.unwrap_or_default(),
                 project: meta
@@ -151,6 +158,29 @@ fn text_of(entry: &Value) -> String {
         .join("\n")
 }
 
+/// A rules file can itself contain examples of the enclosing tag. Stop at
+/// its matching close, without scanning into the following human query.
+fn context_body<'a>(after: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+    let close = format!("</{tag}>");
+    let mut depth = 1usize;
+    for (i, _) in after.match_indices('<') {
+        let tail = &after[i..];
+        if let Some(rest) = tail.strip_prefix(&close) {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&after[..i], rest));
+            }
+        } else if let Some(attrs) = tail[1..].strip_prefix(tag)
+            && (attrs.starts_with('>') || attrs.starts_with(char::is_whitespace))
+            && let Some((attrs, _)) = attrs.split_once('>')
+            && !attrs.trim_end().ends_with('/')
+        {
+            depth += 1;
+        }
+    }
+    None
+}
+
 /// Consume only the desktop envelope. Once we reach a human query, its
 /// markup is data. A stamped notification can open an assistant turn too.
 fn user_text<'a>(raw: &'a str, time: &mut String) -> Option<&'a str> {
@@ -177,6 +207,8 @@ fn user_text<'a>(raw: &'a str, time: &mut String) -> Option<&'a str> {
         );
         if !is_mcp_listing
             && !STRIP_TAGS.contains(&tag)
+            && !CONTEXT_TAGS.contains(&tag)
+            && !tag.starts_with("external_")
             && !matches!(
                 tag,
                 "timestamp"
@@ -191,9 +223,8 @@ fn user_text<'a>(raw: &'a str, time: &mut String) -> Option<&'a str> {
         {
             break;
         }
-        let Some((body, tail)) = after.split_once(&format!("</{tag}>")) else {
-            break;
-        };
+        // An incomplete context block is not a plain human turn.
+        let (body, tail) = context_body(after, tag)?;
         if tag == "timestamp" {
             stamp = Some(turn_time(body).unwrap_or_default());
         }
@@ -201,7 +232,7 @@ fn user_text<'a>(raw: &'a str, time: &mut String) -> Option<&'a str> {
         rest = tail.trim_start();
     }
     if rest.is_empty()
-        || is_contextual_user_fragment(rest)
+        || is_agents_md_instructions(rest)
         || mcp_listing
         || rest.starts_with("Your conversation was summarized due to context constraints.")
         || rest.starts_with("[Previous conversation summary]:")
