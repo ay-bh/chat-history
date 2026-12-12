@@ -572,6 +572,21 @@ enum Retired {
     Failed(String),
 }
 
+// Ownership metadata belongs to the installation directory. Even --force
+// must replace the directory entry, never write through a link elsewhere.
+fn write_sidecar(dir: &Path, hash: &str, new: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    staged.write_all(hash.as_bytes())?;
+    let path = sidecar_path(dir);
+    if new {
+        staged.persist_noclobber(path)?;
+    } else {
+        staged.persist(path)?;
+    }
+    Ok(())
+}
+
 fn write_managed_skill(dir: &Path, content: &str, policy: bool, new: bool) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
@@ -587,15 +602,7 @@ fn write_managed_skill(dir: &Path, content: &str, policy: bool, new: bool) -> bo
     } else {
         std::fs::write(skill_path(dir), content)
     };
-    let result = written.and_then(|_| {
-        let hash = content_hash(content);
-        if new {
-            use std::io::Write;
-            std::fs::File::create_new(sidecar_path(dir))?.write_all(hash.as_bytes())
-        } else {
-            std::fs::write(sidecar_path(dir), hash)
-        }
-    });
+    let result = written.and_then(|_| write_sidecar(dir, &content_hash(content), new));
     if result.is_err() {
         return false;
     }
@@ -675,7 +682,7 @@ fn ensure_one(target: &Target, mode: Mode) -> EnsureAction {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => EnsureAction::Failed,
         // Legacy install (no sidecar).
         Err(_) if on_disk_hash == embedded_hash => {
-            let _ = std::fs::write(sidecar_path(dir), &embedded_hash);
+            let _ = write_sidecar(dir, &embedded_hash, true);
             EnsureAction::AlreadyCurrent
         }
         // Explicit install-skill: adopt pre-sidecar installs so upgrades that
@@ -922,6 +929,29 @@ mod tests {
             assert_eq!(ensure_one(&target(dir), Mode::Quiet), EnsureAction::Failed);
             assert!(!other.exists());
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_sidecar_replacement_never_follows_links() {
+        for exists in [false, true] {
+            with_tmp(|dir| {
+                let other = dir.join("unrelated");
+                if exists {
+                    fs::write(&other, "keep").unwrap();
+                }
+                let sidecar = sidecar_path(dir);
+                std::os::unix::fs::symlink(&other, &sidecar).unwrap();
+                assert_eq!(ensure_one(&target(dir), Mode::Force), EnsureAction::Wrote);
+                assert!(!sidecar.is_symlink());
+                assert!(removable(dir));
+                if exists {
+                    assert_eq!(fs::read_to_string(other).unwrap(), "keep");
+                } else {
+                    assert!(!other.exists());
+                }
+            });
+        }
     }
 
     #[test]
