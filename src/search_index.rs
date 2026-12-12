@@ -274,13 +274,15 @@ fn reset_database(conn: &Connection) -> Result<()> {
 /// Best-effort space reclaim of a previous index generation. Nothing proves a
 /// file is unopened, so it is never unlinked: it is emptied in place through
 /// SQLite, which an older binary still holding it handles as a fresh cache.
-/// Only a file idle for a week is touched, so an older binary in daily use is
-/// left alone; a concurrent writer makes the reset wait briefly, then give up
-/// until a later run.
+/// Only a regular file holding our tables and not written for a week is
+/// touched. An older binary that only read it in that time rebuilds it; a
+/// concurrent writer makes the reset wait briefly, then give up until a later
+/// run.
 fn reclaim_previous_generations(dir: &Path) {
     for stale in PREVIOUS_INDEX_FILENAMES {
         let path = dir.join(stale);
-        let Ok(meta) = fs::metadata(&path) else {
+        // Not followed: a symlink can lead to a file outside the cache.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
         let in_use = ["-wal", "-shm", "-journal"]
@@ -291,7 +293,7 @@ fn reclaim_previous_generations(dir: &Path) {
             .ok()
             .and_then(|m| m.elapsed().ok())
             .is_some_and(|age| age >= PREVIOUS_INDEX_GRACE);
-        if in_use || !idle || meta.len() <= RECLAIMED_SIZE {
+        if !meta.is_file() || in_use || !idle || meta.len() <= RECLAIMED_SIZE {
             continue;
         }
         let Ok(conn) = Connection::open(&path) else {
@@ -300,7 +302,16 @@ fn reclaim_previous_generations(dir: &Path) {
         if conn.busy_timeout(RECLAIM_TIMEOUT).is_err() {
             continue;
         }
-        let _ = reset_database(&conn);
+        // Every release that wrote these files created these four tables.
+        let is_index = conn.query_row(
+            "SELECT count(*) = 4 FROM sqlite_schema WHERE type = 'table'
+             AND name IN ('sessions', 'messages', 'passages', 'passages_fts')",
+            [],
+            |r| r.get(0),
+        );
+        if let Ok(true) = is_index {
+            let _ = reset_database(&conn);
+        }
     }
 }
 

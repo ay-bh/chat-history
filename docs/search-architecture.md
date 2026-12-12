@@ -64,9 +64,10 @@ similarity calculation so the meaning of that option does not change.
 The index is `search-v4.db` under the cache directory, separate from the
 metadata cache. The first writer binds it to a hash of the provider roots in
 `index_profile`. Other profiles use `profile-<hash>/search-v4.db`. Older
-clients continue to use the separate v3 file, which is emptied in place once it
-has been idle for a week, like the v1 and v2 files before it. New directories
-and files use Unix modes 0700 and 0600. Both databases set `secure_delete`; in
+clients continue to use the separate v3 file, which is emptied in place once
+nothing has written to it for a week, like the v1 and v2 files before it. A
+symlink, or a file without the index tables, is left alone. New directories and
+files use Unix modes 0700 and 0600. Both databases set `secure_delete`; in
 the metadata cache, a deleted chat's title and prompt preview are overwritten
 when its row is pruned.
 When the default cache directory is not writable, both caches are served from
