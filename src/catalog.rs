@@ -176,6 +176,8 @@ impl Catalog {
         }
         let conn = Connection::open(&path).ok()?;
         conn.busy_timeout(Duration::from_secs(1)).ok()?;
+        // Pruned rows hold titles and prompts of deleted chats; erase the bytes.
+        conn.pragma_update(None, "secure_delete", "ON").ok()?;
         // Once configured, opening a warm cache must remain read-only even
         // while another process holds its WAL write transaction.
         let mode: String = conn

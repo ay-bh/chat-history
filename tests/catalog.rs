@@ -308,6 +308,31 @@ fn retired_claude_previews_are_pruned_without_touching_other_kinds() {
 }
 
 #[test]
+fn a_deleted_chat_leaves_no_text_behind_in_the_catalog_file() {
+    let tmp = TempDir::new().unwrap();
+    claude(&tmp, "one", "Kept title");
+    let gone = claude(&tmp, "two", "Forgotten title");
+    let args = ["--source", "claude"];
+    let stored = || {
+        fs::read_dir(tmp.path().join("cache"))
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("catalog-v1.db"))
+            .any(|e| {
+                fs::read(e.path())
+                    .unwrap()
+                    .windows(b"Forgotten title".len())
+                    .any(|w| w == b"Forgotten title")
+            })
+    };
+    same_as_uncached(&tmp, &args);
+    assert!(stored(), "the title must be cached before it can be erased");
+    fs::remove_file(gone).unwrap();
+    output(&tmp, &args, true);
+    assert!(!stored(), "deleting the row must also erase its text");
+}
+
+#[test]
 fn resumed_claude_transcript_wins_over_a_nested_legacy_index() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join(format!("claude/projects/live/{ID}.jsonl"));
