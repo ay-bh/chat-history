@@ -7,6 +7,8 @@
 //! discovery reads the first prompt live and it sits in the session signature,
 //! so an edit there would be noticed for a reason unrelated to the digest.
 
+mod common;
+
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, thread, time::Duration};
@@ -17,7 +19,7 @@ const OLD_MS: i64 = 1_735_689_600_000; // 2025-01-01, long before any test runs
 const QUIET: Duration = Duration::from_millis(2100);
 
 fn command(tmp: &TempDir) -> Command {
-    let mut cmd = Command::cargo_bin("chat-history").unwrap();
+    let mut cmd = common::command("chat-history");
     cmd.env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path().join("claude"))

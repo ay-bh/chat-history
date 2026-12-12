@@ -1,3 +1,5 @@
+mod common;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use rusqlite::{Connection, params};
@@ -12,7 +14,7 @@ const ID: &str = "ac000001-4567-4999-8888-000000000001";
 const CHILD: &str = "ac000002-4567-4999-8888-000000000002";
 
 fn command(home: &Path, grok: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("chat-history").unwrap();
+    let mut cmd = common::command("chat-history");
     cmd.current_dir(home)
         .env("HOME", home)
         .env("GROK_HOME", grok)

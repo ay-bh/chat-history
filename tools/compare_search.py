@@ -50,6 +50,9 @@ def main():
                 env = dict(os.environ)
                 for key in ("CHAT_HISTORY_SEARCH_ENGINE", "CHAT_HISTORY_SEARCH_GROUP_BY", "CHAT_HISTORY_REBUILD_INDEX", "CHAT_HISTORY_NO_CACHE"):
                     env.pop(key, None)
+                for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CURSOR_CONVERSATION_ID"):
+                    env.pop(key, None)
+                env["CHAT_HISTORY_NO_AUTO_INSTALL"] = "1"
                 env["CHAT_HISTORY_CACHE_DIR"] = str(args.cache_root.resolve() / name)
                 command = [str(binary), "search", case["query"], "--json", "--limit", str(args.limit),
                            "--to", args.through, *flags, *case.get("args", [])]

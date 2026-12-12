@@ -2,6 +2,8 @@
 //! SQLite only ever adds the pages they free to a free list. Compaction gives
 //! the space back without the search path paying for it.
 
+mod common;
+
 use assert_cmd::Command;
 use serde_json::json;
 use std::{fs, path::Path, thread, time::Duration};
@@ -11,7 +13,7 @@ const ID_A: &str = "aaaaaaaa-1111-2222-3333-aaaaaaaaaaaa";
 const ID_B: &str = "bbbbbbbb-1111-2222-3333-bbbbbbbbbbbb";
 
 fn command(tmp: &TempDir) -> Command {
-    let mut cmd = Command::cargo_bin("chat-history").unwrap();
+    let mut cmd = common::command("chat-history");
     cmd.env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path().join(".claude"))

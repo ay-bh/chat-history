@@ -1,3 +1,5 @@
+mod common;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
@@ -27,11 +29,71 @@ fn write_executable(path: &std::path::Path, script: &str) {
 
 fn isolated_cmd() -> (Command, TempDir) {
     let tmp = TempDir::new().unwrap();
-    let mut cmd = Command::cargo_bin("chat-history").unwrap();
+    let mut cmd = common::command("chat-history");
     cmd.env("CLAUDE_CONFIG_DIR", tmp.path());
     cmd.env_remove("GROK_HOME").env("HOME", tmp.path());
     cmd.env_remove("CODEX_HOME");
     (cmd, tmp)
+}
+
+#[cfg(unix)]
+#[test]
+fn repeat_claude_resume_keeps_local_turns_and_stops_on_copy_failure() {
+    let (mut cmd, tmp) = isolated_cmd();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let id = "abcd0000-1111-2222-3333-666666666666";
+    let project = root.join("projects/-gone");
+    let child = format!("{id}/subagents/agent-a1.jsonl");
+    fs::create_dir_all(project.join(id).join("subagents")).unwrap();
+    let file = format!("{id}.jsonl");
+    let line = claude_record(
+        id,
+        root.join("gone").to_str().unwrap(),
+        "2026-11-01T10:00:00Z",
+        "start",
+    );
+    fs::write(project.join(&file), &line).unwrap();
+    fs::write(project.join(&child), "child").unwrap();
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let local = root
+        .join("projects")
+        .join(chat_history::session::encode_path_for_claude(&work));
+    write_executable(&root.join("claude"), "#!/bin/sh\necho launch >> launches\n");
+    cmd.args(["resume", id])
+        .env("PATH", &root)
+        .current_dir(&work);
+    fs::create_dir_all(local.join(id)).unwrap();
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("Cannot resume"))
+        .stderr(predicate::str::contains("companion path"))
+        .stderr(predicate::str::contains("already exists"));
+    assert!(!work.join("launches").exists());
+    fs::remove_dir(local.join(id)).unwrap();
+    let broken = project.join(id).join("broken");
+    std::os::unix::fs::symlink(project.join("missing"), &broken).unwrap();
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot copy companion"));
+    assert!(!work.join("launches").exists());
+    assert_eq!(fs::read_dir(&local).unwrap().count(), 0);
+    fs::remove_file(broken).unwrap();
+    let dangling = local.join(&file);
+    std::os::unix::fs::symlink(local.join("absent"), &dangling).unwrap();
+    cmd.assert().failure();
+    assert!(!local.join(id).exists());
+    fs::remove_file(dangling).unwrap();
+    cmd.assert().success();
+    let continued = format!("{line}\n{line}\n");
+    fs::write(local.join(&file), &continued).unwrap();
+    cmd.assert().success();
+    assert_eq!(fs::read_to_string(local.join(file)).unwrap(), continued);
+    assert_eq!(fs::read_to_string(local.join(child)).unwrap(), "child");
+    assert_eq!(
+        fs::read_to_string(work.join("launches")).unwrap(),
+        "launch\nlaunch\n"
+    );
 }
 
 #[test]
@@ -147,8 +209,7 @@ fn a_claude_session_copied_by_resume_resolves_to_the_current_workspace_copy() {
         copies.push((workspace, file));
     }
     for (workspace, file) in &copies {
-        let out = Command::cargo_bin("chat-history")
-            .unwrap()
+        let out = common::command("chat-history")
             .args(["find", id])
             .current_dir(workspace)
             .env("PWD", workspace)
@@ -203,8 +264,7 @@ fn resume_placeholder_id_points_at_ide_ui() {
 #[test]
 fn install_skill_creates_files() {
     let tmp = TempDir::new().unwrap();
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .arg("install-skill")
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -227,8 +287,7 @@ fn install_skill_creates_files() {
 #[test]
 fn ensure_skills_runs_on_normal_invocation() {
     let tmp = TempDir::new().unwrap();
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env_remove("USERPROFILE")
@@ -251,8 +310,7 @@ fn ensure_skills_preserves_user_edits() {
     fs::write(dir.join("SKILL.md"), "user customized skill").unwrap();
     fs::write(dir.join(".chat-history-managed"), "deadbeefdeadbeef").unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env_remove("USERPROFILE")
@@ -277,8 +335,7 @@ fn install_skill_adopts_legacy_without_sidecar() {
     )
     .unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .arg("install-skill")
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -305,8 +362,7 @@ fn install_skill_hints_on_user_edited() {
     fs::write(dir.join("SKILL.md"), "user customized skill").unwrap();
     fs::write(dir.join(".chat-history-managed"), "deadbeefdeadbeef").unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .arg("install-skill")
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -330,8 +386,7 @@ fn install_skill_force_overwrites_user_edits() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("SKILL.md"), "user customized skill").unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["install-skill", "--force"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -349,8 +404,7 @@ fn install_skill_force_overwrites_user_edits() {
 #[test]
 fn skill_targets_honor_userprofile_without_home() {
     let tmp = TempDir::new().unwrap();
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .arg("install-skill")
         .env_remove("GROK_HOME")
         .env_remove("HOME")
@@ -366,8 +420,7 @@ fn skill_targets_honor_userprofile_without_home() {
 fn list_shows_short_ids_by_default() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -382,8 +435,7 @@ fn list_shows_short_ids_by_default() {
 fn summarized_shows_short_ids() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .arg("-s")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -419,8 +471,7 @@ fn list_title_is_single_line_without_preamble() {
     )
     .unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -475,8 +526,7 @@ fn completions_generate_for_bash() {
 #[test]
 fn completions_use_invoked_binary_name() {
     let tmp = TempDir::new().unwrap();
-    Command::cargo_bin("ch")
-        .unwrap()
+    common::command("ch")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -502,15 +552,13 @@ fn missing_session_id_is_usage_error() {
 
 #[test]
 fn help_shows_examples_and_subcommand_about() {
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .arg("--help")
         .assert()
         .success()
         .stdout(predicate::str::contains("EXAMPLES:"))
         .stdout(predicate::str::contains("EXIT CODES:"));
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "--help"])
         .assert()
         .success()
@@ -523,8 +571,7 @@ fn help_shows_examples_and_subcommand_about() {
 fn local_flag_is_accepted_after_subcommands() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "nomatchquery", "-L"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -538,8 +585,7 @@ fn local_flag_is_accepted_after_subcommands() {
 fn empty_codex_home_is_treated_as_unset() {
     let tmp = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .arg("install-skill")
         .current_dir(cwd.path())
         .env_remove("GROK_HOME")
@@ -590,8 +636,7 @@ fn ambiguous_short_id_lists_candidates_and_fails() {
     )
     .unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["find", "abcd1234"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -608,8 +653,7 @@ fn ambiguous_short_id_lists_candidates_and_fails() {
         ));
 
     // A longer, unique prefix still resolves.
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["find", "abcd1234-0000-0000-0000-000000000001"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -681,8 +725,7 @@ fn setup_claude_jsonl_only_fixture(tmp: &TempDir) {
 fn claude_jsonl_only_session_lists_ai_title_and_branch() {
     let tmp = TempDir::new().unwrap();
     setup_claude_jsonl_only_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -697,8 +740,7 @@ fn claude_jsonl_only_session_lists_ai_title_and_branch() {
 fn list_shows_fixture_sessions() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -713,8 +755,7 @@ fn list_shows_fixture_sessions() {
 fn list_verbose_shows_ids() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .arg("-v")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -730,8 +771,7 @@ fn list_verbose_shows_ids() {
 fn list_summarize_groups_by_day() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .arg("-s")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -745,8 +785,7 @@ fn list_summarize_groups_by_day() {
 fn search_finds_session_by_title() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "docker"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -761,8 +800,7 @@ fn search_finds_session_by_title() {
 fn search_json_format() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["search", "docker", "--json"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -791,8 +829,7 @@ fn filter_by_source_flag() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
     // All fixture sessions are claude source
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["--source", "cursor-agent"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -807,8 +844,7 @@ fn source_cursor_and_alias_list_agent_transcripts() {
     let tmp = TempDir::new().unwrap();
     setup_cursor_fixture(&tmp);
     for src in ["cursor", "cursor-agent"] {
-        Command::cargo_bin("chat-history")
-            .unwrap()
+        common::command("chat-history")
             .args(["--source", src])
             .env_remove("GROK_HOME")
             .env("HOME", tmp.path())
@@ -824,8 +860,7 @@ fn source_cursor_and_alias_list_agent_transcripts() {
 fn filter_by_branch_flag() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["--branch", "feature-tests"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -840,8 +875,7 @@ fn filter_by_branch_flag() {
 fn keyword_filter_global() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["-k", "docker"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -856,8 +890,7 @@ fn keyword_filter_global() {
 fn keyword_filter_with_search() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["-k", "webpack", "search", "docker"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -872,8 +905,7 @@ fn keyword_filter_with_search() {
 fn date_filter() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["--from", "2025-02-01"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -932,8 +964,7 @@ fn export_without_output_prints_markdown_and_writes_no_file() {
     setup_transcript_fixture(&tmp);
     let cwd = tmp.path().join("cwd");
     fs::create_dir(&cwd).unwrap();
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["export", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
         .current_dir(&cwd)
         .env("CLAUDE_CONFIG_DIR", tmp.path())
@@ -952,8 +983,7 @@ fn export_without_output_prints_markdown_and_writes_no_file() {
 fn export_write_failure_exits_nonzero() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args([
             "export",
             "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -974,8 +1004,7 @@ fn inspect_last_respects_source_filter() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp); // claude, modified 2025-01-15
     setup_codex_fixture(&tmp); // codex, modified 2026-06-10 (newest overall)
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["inspect", "--last", "--source", "claude"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1012,8 +1041,7 @@ fn inspect_counts_usage_once_per_api_message() {
     )
     .unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["inspect", session_id])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1029,8 +1057,7 @@ fn inspect_counts_usage_once_per_api_message() {
 fn search_uuid_case_insensitive_finds_session() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1047,8 +1074,7 @@ fn search_uuid_case_insensitive_finds_session() {
 fn search_uuid_miss_prints_fallthrough_notice() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "99999999-9999-9999-9999-999999999999"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1080,8 +1106,7 @@ fn search_uuid_mentioned_in_content_falls_back_to_content_search() {
     )
     .unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "550e8400-e29b-41d4-a716-446655440000"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1097,8 +1122,7 @@ fn search_uuid_mentioned_in_content_falls_back_to_content_search() {
 fn inspect_accepts_uppercase_session_id() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["inspect", "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1115,8 +1139,7 @@ fn view_last_respects_source_filter() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp); // claude, modified 2025-01-15
     setup_codex_fixture(&tmp); // codex, modified 2026-06-10 (newest overall)
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["view", "--last", "--source", "claude", "--plain"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1163,8 +1186,7 @@ fn index_entry_garbage_created_falls_back_to_mtime() {
 
     // The file's mtime (today) is the fallback date, so a wide date filter
     // must still include the session instead of silently dropping it.
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["--from", "2020-01-01"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1207,8 +1229,7 @@ fn index_entry_missing_created_still_listed() {
     )
     .unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -1256,7 +1277,7 @@ fn piped_output_closed_early_does_not_panic() {
     let tmp = TempDir::new().unwrap();
     let session_id = setup_large_transcript_fixture(&tmp);
     let bin = assert_cmd::cargo::cargo_bin("chat-history");
-    let out = std::process::Command::new("sh")
+    let out = common::isolated("sh")
         .arg("-c")
         .arg(format!(
             "'{}' view {session_id} --plain | head -n 1",
@@ -1366,8 +1387,7 @@ fn setup_rich_transcript_fixture(tmp: &TempDir) {
 fn deep_search_with_transcript() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "webpack production"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1382,8 +1402,7 @@ fn deep_search_with_transcript() {
 fn inspect_session_with_transcript() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["inspect", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1397,8 +1416,7 @@ fn inspect_session_with_transcript() {
 fn inspect_last_session() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["inspect", "--last"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1412,8 +1430,7 @@ fn inspect_last_session() {
 fn view_session_with_transcript() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["view", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1427,8 +1444,7 @@ fn view_session_with_transcript() {
 fn view_plain_output() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["view", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "--plain"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1446,8 +1462,7 @@ fn view_plain_output() {
 fn view_with_tools_flag() {
     let tmp = TempDir::new().unwrap();
     setup_rich_transcript_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["view", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "--tools"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1465,8 +1480,7 @@ fn view_with_tools_flag() {
 fn view_last_session() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["view", "--last"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1490,8 +1504,7 @@ fn export_creates_file() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
     let out_file = tmp.path().join("export.md");
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args([
             "export",
             "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -1515,8 +1528,7 @@ fn export_creates_file() {
 fn find_session_prints_path() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["find", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1530,8 +1542,7 @@ fn find_session_prints_path() {
 fn search_by_uuid() {
     let tmp = TempDir::new().unwrap();
     setup_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1545,8 +1556,7 @@ fn search_by_uuid() {
 fn no_color_env_disables_colors() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -1563,8 +1573,7 @@ fn no_color_env_disables_colors() {
 fn inspect_shows_tools_and_files() {
     let tmp = TempDir::new().unwrap();
     setup_rich_transcript_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["inspect", "--last"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1602,8 +1611,7 @@ fn inspect_shows_tools_and_files() {
 fn inspect_shows_accomplishments_and_decisions() {
     let tmp = TempDir::new().unwrap();
     setup_rich_transcript_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["inspect", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1626,8 +1634,7 @@ fn inspect_shows_accomplishments_and_decisions() {
 fn inspect_shows_model_and_tokens() {
     let tmp = TempDir::new().unwrap();
     setup_rich_transcript_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["inspect", "--last"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1650,8 +1657,7 @@ fn inspect_shows_model_and_tokens() {
 fn deep_search_json_combined() {
     let tmp = TempDir::new().unwrap();
     setup_rich_transcript_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["search", "authentication error", "--json"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1686,8 +1692,7 @@ fn deep_search_json_combined() {
 fn deep_search_finds_tool_output_content() {
     let tmp = TempDir::new().unwrap();
     setup_rich_transcript_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "rate limiting brute force"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1703,8 +1708,7 @@ fn export_preserves_all_messages() {
     let tmp = TempDir::new().unwrap();
     setup_rich_transcript_fixture(&tmp);
     let out_file = tmp.path().join("export.md");
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args([
             "export",
             "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -1774,8 +1778,7 @@ fn malformed_jsonl_handled_gracefully() {
     )
     .unwrap();
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["view", session_id])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -1877,8 +1880,7 @@ fn setup_codex_fixture(tmp: &TempDir) {
 fn codex_sessions_listed() {
     let tmp = TempDir::new().unwrap();
     setup_codex_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path())
@@ -1903,8 +1905,7 @@ fn codex_source_filter() {
     let tmp = TempDir::new().unwrap();
     setup_codex_fixture(&tmp);
     setup_cursor_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["--source", "codex"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -1929,8 +1930,7 @@ fn codex_source_filter() {
 fn codex_session_view() {
     let tmp = TempDir::new().unwrap();
     setup_codex_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["view", "--last", "--plain"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -1955,8 +1955,7 @@ fn codex_session_view() {
 fn codex_session_deep_search() {
     let tmp = TempDir::new().unwrap();
     setup_codex_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "async handlers"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -1974,8 +1973,7 @@ fn codex_home_env_override() {
     setup_codex_fixture(&tmp);
     let codex_home = tmp.path().join(".codex");
     let other_home = TempDir::new().unwrap();
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .env_remove("GROK_HOME")
         .env("HOME", other_home.path())
         .env("CLAUDE_CONFIG_DIR", other_home.path())
@@ -1995,8 +1993,7 @@ fn codex_home_env_override() {
 fn cursor_sessions_listed() {
     let tmp = TempDir::new().unwrap();
     setup_cursor_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path())
@@ -2054,8 +2051,7 @@ fn duplicate_cursor_session_id_lists_copies_and_resolves() {
     let tmp = TempDir::new().unwrap();
     setup_cursor_duplicate_id_fixture(&tmp);
 
-    let list = Command::cargo_bin("chat-history")
-        .unwrap()
+    let list = common::command("chat-history")
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path())
@@ -2069,8 +2065,7 @@ fn duplicate_cursor_session_id_lists_copies_and_resolves() {
         "duplicate ids should be labeled: {stdout}"
     );
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["find", "bbbbbbbb"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -2088,8 +2083,7 @@ fn duplicate_cursor_session_id_lists_copies_and_resolves() {
 fn cursor_session_view() {
     let tmp = TempDir::new().unwrap();
     setup_cursor_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["view", "--last", "--plain"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -2113,8 +2107,7 @@ fn cursor_session_view() {
 fn cursor_session_deep_search() {
     let tmp = TempDir::new().unwrap();
     setup_cursor_fixture(&tmp);
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "connection pooling"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -2130,8 +2123,7 @@ fn cursor_subagent_sessions_hidden_by_default() {
     let tmp = TempDir::new().unwrap();
     setup_cursor_subagent_fixture(&tmp);
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["--source", "cursor-agent"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -2141,8 +2133,7 @@ fn cursor_subagent_sessions_hidden_by_default() {
         .success()
         .stdout(predicate::str::contains("audit parser edge cases").not());
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["search", "subagent analysis", "--source", "cursor-agent"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -2159,8 +2150,7 @@ fn cursor_subagent_sessions_listed_and_searchable_with_flag() {
     let tmp = TempDir::new().unwrap();
     setup_cursor_subagent_fixture(&tmp);
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args(["--source", "cursor-agent", "--sidechains"])
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -2171,8 +2161,7 @@ fn cursor_subagent_sessions_listed_and_searchable_with_flag() {
         .stdout(predicate::str::contains("audit parser edge cases"))
         .stdout(predicate::str::contains("[subagent]"));
 
-    Command::cargo_bin("chat-history")
-        .unwrap()
+    common::command("chat-history")
         .args([
             "search",
             "subagent analysis",
@@ -2197,8 +2186,7 @@ fn timeframe_excludes_empty_timestamp_messages() {
     setup_cursor_fixture(&tmp);
 
     // Without timeframe: deep search should find Cursor results
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["search", "database"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -2213,8 +2201,7 @@ fn timeframe_excludes_empty_timestamp_messages() {
     );
 
     // With timeframe: empty-timestamp Cursor messages should be excluded
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["search", "database", "--timeframe", "today"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -2284,8 +2271,7 @@ fn local_flag_works_with_search() {
     }
 
     // Without -L: every project appears
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -2301,8 +2287,7 @@ fn local_flag_works_with_search() {
 
     // With -L from alpha: alpha and its subfolder, not alpha-old
     for args in [&["-L", "search", "deploy"][..], &["-L"][..]] {
-        let output = Command::cargo_bin("chat-history")
-            .unwrap()
+        let output = common::command("chat-history")
             .args(args)
             .current_dir(&alpha_dir)
             .env("PWD", &alpha_dir)
@@ -2331,8 +2316,7 @@ fn mixed_sources_both_listed() {
     let tmp = TempDir::new().unwrap();
     setup_fixture(&tmp);
     setup_cursor_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
         .env("HOME", tmp.path())
@@ -2391,8 +2375,7 @@ fn setup_short_message_fixture(tmp: &TempDir) {
 fn short_message_fix_ci_is_searchable() {
     let tmp = TempDir::new().unwrap();
     setup_short_message_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["search", "fix ci"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -2415,8 +2398,7 @@ fn short_message_fix_ci_is_searchable() {
 fn short_message_git_rebase_is_searchable() {
     let tmp = TempDir::new().unwrap();
     setup_short_message_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["search", "git rebase"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -2439,8 +2421,7 @@ fn short_message_git_rebase_is_searchable() {
 fn short_message_run_tests_is_searchable() {
     let tmp = TempDir::new().unwrap();
     setup_short_message_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["search", "run tests"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -2460,8 +2441,7 @@ fn short_message_run_tests_is_searchable() {
 fn short_noise_ok_does_not_pollute_unrelated_search() {
     let tmp = TempDir::new().unwrap();
     setup_short_message_fixture(&tmp);
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["search", "webpack kubernetes", "--json"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -2499,8 +2479,7 @@ fn empty_and_whitespace_messages_still_filtered() {
         .join("\n");
     fs::write(&jsonl_path, &jsonl).unwrap();
 
-    let output = Command::cargo_bin("chat-history")
-        .unwrap()
+    let output = common::command("chat-history")
         .args(["search", "hello claude help", "--json"])
         .env("CLAUDE_CONFIG_DIR", tmp.path())
         .env_remove("GROK_HOME")
@@ -2562,7 +2541,7 @@ fn setup_cursor_ide_fixture(tmp: &TempDir) -> std::path::PathBuf {
 }
 
 fn cursor_ide_cmd(tmp: &TempDir, user: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("chat-history").unwrap();
+    let mut cmd = common::command("chat-history");
     cmd.env("CLAUDE_CONFIG_DIR", tmp.path());
     cmd.env_remove("GROK_HOME").env("HOME", tmp.path());
     cmd.env_remove("CODEX_HOME");
@@ -2757,8 +2736,7 @@ fn a_claude_session_lists_on_the_local_day_it_started() {
     )
     .unwrap();
     let list = |tz: &str, day: &str| {
-        let output = Command::cargo_bin("chat-history")
-            .unwrap()
+        let output = common::command("chat-history")
             .args(["--from", day, "--to", day, "-v"])
             .env("CLAUDE_CONFIG_DIR", tmp.path())
             .env_remove("GROK_HOME")

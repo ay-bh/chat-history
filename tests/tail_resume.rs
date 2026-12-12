@@ -4,6 +4,8 @@
 //! it saw: the head of the file and the bytes just before the offset are
 //! fingerprinted. Anything else (a rewrite, a shrink) parses from the start.
 
+mod common;
+
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::PathBuf, thread, time::Duration};
@@ -13,7 +15,7 @@ const ID: &str = "aaaaaaaa-1111-2222-3333-aaaaaaaaaaaa";
 const QUIET: Duration = Duration::from_millis(2100);
 
 fn command(tmp: &TempDir) -> Command {
-    let mut cmd = Command::cargo_bin("chat-history").unwrap();
+    let mut cmd = common::command("chat-history");
     cmd.env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path().join(".claude"))

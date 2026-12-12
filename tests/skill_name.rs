@@ -3,6 +3,8 @@
 //! Cursor. The old name `chat-history` stays typeable as a stub that only runs
 //! when invoked by name and points to the new one.
 
+mod common;
+
 use assert_cmd::Command;
 use chat_history::skill_install::{MANAGED_SIDECAR, content_hash};
 use predicates::prelude::*;
@@ -10,7 +12,7 @@ use std::{fs, path::Path};
 use tempfile::TempDir;
 
 fn cmd(home: &Path) -> Command {
-    let mut c = Command::cargo_bin("chat-history").unwrap();
+    let mut c = common::command("chat-history");
     c.env_remove("GROK_HOME")
         .env("HOME", home)
         .env_remove("USERPROFILE")
@@ -711,4 +713,55 @@ fn a_name_yaml_would_read_as_a_number_or_keyword_stays_a_string() {
         .assert()
         .success();
     assert!(read(h.join(".claude/skills/123/SKILL.md")).contains("\nname: \"123\"\n"));
+}
+
+#[test]
+fn automatic_install_can_be_disabled_independently_of_explicit_install() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join(".agents/skills/history/SKILL.md");
+    let mut c = cmd(tmp.path());
+    c.env("CHAT_HISTORY_NO_AUTO_INSTALL", "1")
+        .assert()
+        .success();
+    assert!(!file.exists());
+    c.arg("install-skill").assert().success();
+    assert!(file.is_file());
+}
+
+#[test]
+fn explicit_removal_upgrades_even_when_auto_install_is_disabled() {
+    let home = TempDir::new().unwrap();
+    let h = home.path();
+    old_layout(h);
+    cmd(h)
+        .env("CHAT_HISTORY_NO_AUTO_INSTALL", "1")
+        .args(["install-skill", "--remove-old-name"])
+        .assert()
+        .success();
+    for root in [".claude/skills", ".agents/skills"] {
+        assert!(h.join(root).join("history/SKILL.md").is_file());
+        assert!(!h.join(root).join("chat-history/SKILL.md").exists());
+    }
+    refresh(h);
+    assert!(!h.join(".claude/skills/chat-history/SKILL.md").exists());
+}
+
+#[test]
+fn partial_install_identifies_the_orphan_instead_of_claiming_success() {
+    let home = TempDir::new().unwrap();
+    let h = home.path();
+    let dir = h.join(".claude/skills/history");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(MANAGED_SIDECAR), "unknown").unwrap();
+    cmd(h)
+        .arg("install-skill")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("without SKILL.md"))
+        .stdout(predicate::str::contains("Done. Use").not());
+    assert_eq!(read(dir.join(MANAGED_SIDECAR)), "unknown");
+    assert!(!dir.join("SKILL.md").exists());
+    assert!(h.join(".agents/skills/history/SKILL.md").is_file());
+    cmd(h).args(["install-skill", "--force"]).assert().success();
+    assert!(dir.join("SKILL.md").is_file());
 }
