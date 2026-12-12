@@ -839,7 +839,12 @@ fn mixed_claude_results_keep_independent_output_at_its_original_ordinal() {
         vec![(ID_A.to_owned(), "tool".to_owned(), Some(2))]
     );
     // Simulate the old parser's omission and its still-valid byte offset.
-    let db = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let db = rusqlite::Connection::open(
+        tmp.path()
+            .join("cache")
+            .join(chat_history::search_index::INDEX_FILENAME),
+    )
+    .unwrap();
     db.execute_batch(
         "PRAGMA foreign_keys=ON;
         UPDATE sessions SET fingerprint=json_remove(fingerprint,'$.split_results');
