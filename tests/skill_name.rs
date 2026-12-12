@@ -745,3 +745,23 @@ fn explicit_removal_upgrades_even_when_auto_install_is_disabled() {
     refresh(h);
     assert!(!h.join(".claude/skills/chat-history/SKILL.md").exists());
 }
+
+#[test]
+fn partial_install_identifies_the_orphan_instead_of_claiming_success() {
+    let home = TempDir::new().unwrap();
+    let h = home.path();
+    let dir = h.join(".claude/skills/history");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(MANAGED_SIDECAR), "unknown").unwrap();
+    cmd(h)
+        .arg("install-skill")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("without SKILL.md"))
+        .stdout(predicate::str::contains("Done. Use").not());
+    assert_eq!(read(dir.join(MANAGED_SIDECAR)), "unknown");
+    assert!(!dir.join("SKILL.md").exists());
+    assert!(h.join(".agents/skills/history/SKILL.md").is_file());
+    cmd(h).args(["install-skill", "--force"]).assert().success();
+    assert!(dir.join("SKILL.md").is_file());
+}

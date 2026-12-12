@@ -360,7 +360,7 @@ impl RootResult {
         let skill = skill_path(&self.skill.0.dir).display().to_string();
         self.placed()
             && self.stub.as_ref().is_none_or(|(stub, a)| {
-                *a != EnsureAction::Failed
+                !matches!(a, EnsureAction::Failed | EnsureAction::OrphanedSidecar)
                     && std::fs::read_to_string(skill_path(&stub.dir))
                         .is_ok_and(|s| !s.contains(STUB_HEADING) || s.contains(&skill))
             })
@@ -629,6 +629,7 @@ enum EnsureAction {
     /// Sidecar-less copy that differs from embedded and is not adopted (the
     /// quiet path, or not recognisably this skill).
     LeftLegacy,
+    OrphanedSidecar,
     Failed,
 }
 
@@ -658,7 +659,8 @@ fn ensure_one(target: &Target, mode: Mode) -> EnsureAction {
             // sidecar, including an unreadable file or dangling link.
             return match std::fs::symlink_metadata(sidecar_path(dir)) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => write(EnsureAction::Wrote),
-                _ => EnsureAction::Failed,
+                Ok(_) => EnsureAction::OrphanedSidecar,
+                Err(_) => EnsureAction::Failed,
             };
         }
         Err(_) => return EnsureAction::Failed,
@@ -715,6 +717,10 @@ fn report_install(target: &Target, action: &EnsureAction, label: &str) {
         EnsureAction::LeftLegacy => println!(
             "  left alone → {} (not managed; use --force to overwrite)",
             shown.display()
+        ),
+        EnsureAction::OrphanedSidecar => eprintln!(
+            "  Skipped {label}. Found {} without SKILL.md. Inspect the file before using --force to replace it.",
+            sidecar_path(&target.dir).display()
         ),
         EnsureAction::Failed => eprintln!(
             "  skip {label}: could not write to {}",
@@ -775,6 +781,16 @@ pub fn install_skill(force: bool, name: Option<&str>) {
             &retired,
             "edited or not ours; remove it if you no longer want it",
         );
+    }
+    // A different root may have succeeded. Do not claim all integrations
+    // are ready when an ownership conflict requires a decision.
+    if results.iter().any(|r| {
+        r.skill.1 == EnsureAction::OrphanedSidecar
+            || r.stub
+                .as_ref()
+                .is_some_and(|(_, a)| *a == EnsureAction::OrphanedSidecar)
+    }) {
+        std::process::exit(1);
     }
     let taken: Vec<&str> = results
         .iter()
@@ -913,7 +929,10 @@ mod tests {
         with_tmp(|dir| {
             fs::write(sidecar_path(dir), [0xff]).unwrap();
             for mode in [Mode::Quiet, Mode::Explicit] {
-                assert_eq!(ensure_one(&target(dir), mode), EnsureAction::Failed);
+                assert_eq!(
+                    ensure_one(&target(dir), mode),
+                    EnsureAction::OrphanedSidecar
+                );
                 assert!(!skill_path(dir).exists());
                 assert_eq!(fs::read(sidecar_path(dir)).unwrap(), [0xff]);
             }

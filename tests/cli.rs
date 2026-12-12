@@ -66,7 +66,9 @@ fn repeat_claude_resume_keeps_local_turns_and_stops_on_copy_failure() {
     fs::create_dir_all(local.join(id)).unwrap();
     cmd.assert()
         .failure()
-        .stderr(predicate::str::contains("Cannot resume"));
+        .stderr(predicate::str::contains("Cannot resume"))
+        .stderr(predicate::str::contains("companion path"))
+        .stderr(predicate::str::contains("already exists"));
     assert!(!work.join("launches").exists());
     fs::remove_dir(local.join(id)).unwrap();
     let broken = project.join(id).join("broken");

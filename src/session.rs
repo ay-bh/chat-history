@@ -478,6 +478,12 @@ pub fn copy_session_to_dir(session: &Session, target_dir: &Path) -> std::io::Res
         if companion.try_exists()? {
             let dest = target_dir.join(id);
             stage_companion(&companion, &dest).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return std::io::Error::new(e.kind(), format!(
+                        "companion path {} already exists. Check for another resume and inspect the existing files before retrying.",
+                        dest.display()
+                    ));
+                }
                 std::io::Error::new(
                     e.kind(),
                     format!("cannot copy companion to {}: {e}", dest.display()),
