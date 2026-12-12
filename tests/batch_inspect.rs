@@ -1,6 +1,8 @@
 //! `inspect` takes several sessions at once, `--brief` cuts each to a few
 //! lines, and accomplishments come from how each turn ended, not from any
 //! sentence that happens to say "fixed" or "created".
+mod common;
+
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::fs;
@@ -103,7 +105,7 @@ fn fixture() -> TempDir {
 }
 
 fn cmd(tmp: &TempDir) -> Command {
-    let mut cmd = Command::cargo_bin("chat-history").unwrap();
+    let mut cmd = common::command("chat-history");
     cmd.env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path().join(".claude"))

@@ -3,13 +3,15 @@
 //! second file under the same id, many sessions started within a minute of
 //! each other, and conversations resumed on a later day.
 
+mod common;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::{fs, path::Path};
 use tempfile::TempDir;
 
 fn cmd(home: &Path) -> Command {
-    let mut c = Command::cargo_bin("chat-history").unwrap();
+    let mut c = common::command("chat-history");
     c.env_remove("GROK_HOME")
         .env("HOME", home)
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))

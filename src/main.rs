@@ -821,19 +821,13 @@ fn main() {
                         "Project dir {} no longer exists, copying session to current directory...",
                         session.project
                     );
-                    match std::env::current_dir() {
-                        Ok(cwd) => {
-                            let encoded = session::encode_path_for_claude(&cwd);
-                            let target = session::claude_projects_dir().join(&encoded);
-                            if let Err(e) = session::copy_session_to_dir(session, &target) {
-                                eprintln!("Warning: failed to copy session files: {e}");
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "Warning: could not determine current directory; skipping session copy: {e}"
-                            );
-                        }
+                    if let Err(e) = std::env::current_dir().and_then(|cwd| {
+                        let target = session::claude_projects_dir()
+                            .join(session::encode_path_for_claude(&cwd));
+                        session::copy_session_to_dir(session, &target)
+                    }) {
+                        eprintln!("Cannot resume Claude session safely: {e}");
+                        std::process::exit(1);
                     }
                 } else {
                     eprintln!(

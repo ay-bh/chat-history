@@ -572,18 +572,22 @@ enum Retired {
     Failed(String),
 }
 
-fn write_managed_skill(dir: &Path, content: &str, policy: bool) -> bool {
+fn write_managed_skill(dir: &Path, content: &str, policy: bool, new: bool) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    if !policy && is_stub(dir) && !remove_stub_policy(dir) {
+    if !new && !policy && is_stub(dir) && !remove_stub_policy(dir) {
         // The real skill replacing a stub must not keep its no-implicit-use
         // policy. Failing here leaves the stub, so the next run retries.
         return false;
     }
-    if !(std::fs::write(skill_path(dir), content).is_ok()
-        && std::fs::write(sidecar_path(dir), content_hash(content)).is_ok())
-    {
+    let written = if new {
+        use std::io::Write;
+        std::fs::File::create_new(skill_path(dir)).and_then(|mut f| f.write_all(content.as_bytes()))
+    } else {
+        std::fs::write(skill_path(dir), content)
+    };
+    if !(written.is_ok() && std::fs::write(sidecar_path(dir), content_hash(content)).is_ok()) {
         return false;
     }
     // After SKILL.md, so a failed write never leaves the policy beside the
@@ -623,7 +627,12 @@ fn ensure_one(target: &Target, mode: Mode) -> EnsureAction {
     let dir = target.dir.as_path();
     let embedded_hash = content_hash(&target.content);
     let write = |done| {
-        if write_managed_skill(dir, &target.content, target.policy) {
+        if write_managed_skill(
+            dir,
+            &target.content,
+            target.policy,
+            mode != Mode::Force && done == EnsureAction::Wrote,
+        ) {
             done
         } else {
             EnsureAction::Failed
@@ -633,9 +642,10 @@ fn ensure_one(target: &Target, mode: Mode) -> EnsureAction {
     if mode == Mode::Force {
         return write(EnsureAction::Wrote);
     }
-    // Missing (or unreadable) → install.
-    let Ok(on_disk) = std::fs::read_to_string(skill_path(dir)) else {
-        return write(EnsureAction::Wrote);
+    let on_disk = match std::fs::read_to_string(skill_path(dir)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return write(EnsureAction::Wrote),
+        Err(_) => return EnsureAction::Failed,
     };
     let on_disk_hash = content_hash(&on_disk);
     match std::fs::read_to_string(sidecar_path(dir)) {
@@ -644,6 +654,7 @@ fn ensure_one(target: &Target, mode: Mode) -> EnsureAction {
         // Still our copy. Refresh if embedded skill changed.
         Ok(_) if on_disk_hash == embedded_hash => EnsureAction::AlreadyCurrent,
         Ok(_) => write(EnsureAction::Refreshed),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => EnsureAction::Failed,
         // Legacy install (no sidecar).
         Err(_) if on_disk_hash == embedded_hash => {
             let _ = std::fs::write(sidecar_path(dir), &embedded_hash);
@@ -670,6 +681,9 @@ fn ensure_one(target: &Target, mode: Mode) -> EnsureAction {
 /// prints; never overwrites user-edited or ambiguous legacy skills. Safe to
 /// call on every CLI invocation.
 pub fn ensure_skills() {
+    if std::env::var_os("CHAT_HISTORY_NO_AUTO_INSTALL").is_some() {
+        return;
+    }
     let name = chosen_name();
     let results = install(&name, Mode::Quiet);
     finish_upgrade(&results, &name);
@@ -851,6 +865,34 @@ mod tests {
     fn content_hash_stable() {
         assert_eq!(content_hash("abc"), content_hash("abc"));
         assert_ne!(content_hash("abc"), content_hash("abd"));
+    }
+
+    #[test]
+    fn invalid_utf8_is_not_a_missing_skill_or_sidecar() {
+        with_tmp(|dir| {
+            let path = skill_path(dir);
+            fs::write(&path, [0xff]).unwrap();
+            for mode in [Mode::Quiet, Mode::Explicit] {
+                assert_eq!(ensure_one(&target(dir), mode), EnsureAction::Failed);
+                assert_eq!(fs::read(&path).unwrap(), [0xff]);
+                assert!(!sidecar_path(dir).exists());
+            }
+            fs::write(&path, SKILL_CONTENT).unwrap();
+            fs::write(sidecar_path(dir), [0xff]).unwrap();
+            assert_eq!(ensure_one(&target(dir), Mode::Quiet), EnsureAction::Failed);
+            assert_eq!(fs::read(sidecar_path(dir)).unwrap(), [0xff]);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_skill_does_not_follow_dangling_link() {
+        with_tmp(|dir| {
+            let other = dir.join("other");
+            std::os::unix::fs::symlink(&other, skill_path(dir)).unwrap();
+            assert_eq!(ensure_one(&target(dir), Mode::Quiet), EnsureAction::Failed);
+            assert!(!other.exists());
+        });
     }
 
     #[test]

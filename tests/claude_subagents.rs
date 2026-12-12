@@ -2,6 +2,8 @@
 //! `<project>/<session>/subagents/agent-<id>.jsonl`, with a `.meta.json`
 //! describing the task. `--sidechains` lists and searches them.
 
+mod common;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::{fs, path::Path};
@@ -10,7 +12,7 @@ use tempfile::TempDir;
 const SESSION: &str = "d3752d92-9fae-432f-9f9f-10e4066cc131";
 
 fn cmd(home: &Path) -> Command {
-    let mut c = Command::cargo_bin("chat-history").unwrap();
+    let mut c = common::command("chat-history");
     c.env_remove("GROK_HOME")
         .env("HOME", home)
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))

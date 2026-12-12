@@ -1,3 +1,5 @@
+mod common;
+
 use assert_cmd::Command;
 use rusqlite::{Connection, params};
 use serde_json::json;
@@ -10,7 +12,7 @@ use tempfile::TempDir;
 const ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
 fn command(tmp: &TempDir) -> Command {
-    let mut cmd = Command::cargo_bin("chat-history").unwrap();
+    let mut cmd = common::command("chat-history");
     cmd.env_remove("GROK_HOME")
         .env("HOME", tmp.path())
         .env("CLAUDE_CONFIG_DIR", tmp.path().join("claude"))

@@ -3,6 +3,8 @@
 //! Cursor. The old name `chat-history` stays typeable as a stub that only runs
 //! when invoked by name and points to the new one.
 
+mod common;
+
 use assert_cmd::Command;
 use chat_history::skill_install::{MANAGED_SIDECAR, content_hash};
 use predicates::prelude::*;
@@ -10,7 +12,7 @@ use std::{fs, path::Path};
 use tempfile::TempDir;
 
 fn cmd(home: &Path) -> Command {
-    let mut c = Command::cargo_bin("chat-history").unwrap();
+    let mut c = common::command("chat-history");
     c.env_remove("GROK_HOME")
         .env("HOME", home)
         .env_remove("USERPROFILE")
@@ -711,4 +713,17 @@ fn a_name_yaml_would_read_as_a_number_or_keyword_stays_a_string() {
         .assert()
         .success();
     assert!(read(h.join(".claude/skills/123/SKILL.md")).contains("\nname: \"123\"\n"));
+}
+
+#[test]
+fn automatic_install_can_be_disabled_independently_of_explicit_install() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join(".agents/skills/history/SKILL.md");
+    let mut c = cmd(tmp.path());
+    c.env("CHAT_HISTORY_NO_AUTO_INSTALL", "1")
+        .assert()
+        .success();
+    assert!(!file.exists());
+    c.arg("install-skill").assert().success();
+    assert!(file.is_file());
 }

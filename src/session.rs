@@ -451,14 +451,32 @@ pub fn copy_session_to_dir(session: &Session, target_dir: &Path) -> std::io::Res
             format!("session file path '{}' has no filename", session.file),
         )
     })?;
-    fs::copy(src, target_dir.join(filename))?;
-
+    let destination = target_dir.join(filename);
+    // A continued copy still records its original workspace. It may already
+    // be the selected transcript here, including through a directory alias.
+    if same_file(src, &destination) {
+        return Ok(());
+    }
+    if destination.try_exists()? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("refusing to replace {}", destination.display()),
+        ));
+    }
+    // Publish the JSONL last. A failed copy must never become the preferred
+    // local transcript on the next invocation, even if two resumes race.
+    let staged = tempfile::NamedTempFile::new_in(target_dir)?;
+    fs::copy(src, staged.path())?;
     if let Some(parent) = src.parent() {
+        if Path::new(id).file_name() != Some(std::ffi::OsStr::new(id)) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         let companion = parent.join(id);
-        if companion.is_dir() {
+        if companion.try_exists()? {
             copy_dir_recursive(&companion, &target_dir.join(id))?;
         }
     }
+    staged.persist_noclobber(destination).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -649,14 +667,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
+    // An existing tree may contain newer subagent transcripts. Never
+    // merge into it or follow a pre-existing destination symlink.
+    let entries = fs::read_dir(src)?;
+    fs::create_dir(dst)?;
+    for entry in entries {
         let entry = entry?;
         let dest_path = dst.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             copy_dir_recursive(&entry.path(), &dest_path)?;
         } else {
-            fs::copy(entry.path(), &dest_path)?;
+            let staged = tempfile::NamedTempFile::new_in(dst)?;
+            fs::copy(entry.path(), staged.path())?;
+            staged.persist_noclobber(dest_path).map_err(|e| e.error)?;
         }
     }
     Ok(())
@@ -4170,6 +4193,36 @@ mod tests {
             std::fs::read_to_string(target.join("test.jsonl")).unwrap(),
             "test data"
         );
+    }
+
+    #[test]
+    fn resume_never_overwrites_a_different_transcript_or_companion() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = make_session("thread", "2026-12-01", "claude", "/gone", "", "");
+        let src = tmp.path().join("thread.jsonl");
+        s.file = src.to_string_lossy().into_owned();
+        std::fs::write(&src, "old").unwrap();
+        let target = tmp.path().join("new");
+        std::fs::create_dir(&target).unwrap();
+        let dest = target.join("thread.jsonl");
+        std::fs::write(&dest, "continued").unwrap();
+        assert!(copy_session_to_dir(&s, &target).is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "continued");
+
+        std::fs::remove_file(&dest).unwrap();
+        for (dir, text) in [(tmp.path(), "old"), (&target, "continued")] {
+            std::fs::create_dir(dir.join("thread")).unwrap();
+            std::fs::write(dir.join("thread/child"), text).unwrap();
+        }
+        assert!(copy_session_to_dir(&s, &target).is_err());
+        assert!(!dest.exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("thread/child")).unwrap(),
+            "continued"
+        );
+        std::fs::hard_link(&src, &dest).unwrap();
+        copy_session_to_dir(&s, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "old");
     }
 
     #[test]
