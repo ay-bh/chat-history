@@ -35,6 +35,26 @@ pub fn prepare(name: &str) -> Option<PathBuf> {
     Some(resolved.dir.clone())
 }
 
+pub(crate) fn prepare_profile(name: &str, profile: &str) -> Option<PathBuf> {
+    let resolved = resolve()?;
+    if let Kind::Fallback { from, .. } = &resolved.kind {
+        let source = from.join(profile);
+        let target = resolved.dir.join(profile);
+        if source.join(name).is_file() {
+            if private_dir(&target).is_some() {
+                seed_file(&source, &target, name);
+            }
+        } else if !target.join(name).is_file() {
+            seed_file(from, &resolved.dir, name);
+        }
+    }
+    Some(resolved.dir.clone())
+}
+
+pub fn trace_enabled() -> bool {
+    std::env::var_os("CHAT_HISTORY_TRACE").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// The process-wide cache directory: the environment override, else the
 /// default under the home directory, else a private temp directory. Prints
 /// one note the first time the temp directory is created; reuse is quiet.
@@ -49,6 +69,15 @@ pub fn resolve() -> Option<&'static Resolved> {
                     resolve_with(&home, false, &fallback_roots())
                 }
             };
+            if trace_enabled() {
+                let kind = match resolved.as_ref().map(|r| &r.kind) {
+                    Some(Kind::Explicit) => "explicit",
+                    Some(Kind::Fallback { .. }) => "fallback",
+                    Some(Kind::Default) => "default",
+                    None => "unavailable",
+                };
+                eprintln!("chat-history cache_root={kind}");
+            }
             if let Some(Resolved {
                 dir,
                 kind: Kind::Fallback {

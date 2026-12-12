@@ -24,7 +24,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub type SearchError = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, SearchError>;
-pub const INDEX_FILENAME: &str = "search-v3.db";
+// v3 is still writable by clients that ignore profile ownership. Never
+// adopt, seed from or reclaim their shared database.
+pub const INDEX_FILENAME: &str = "search-v4.db";
 /// Earlier generations have another schema: v1 wrote full-text rows through
 /// an insert trigger, v2 had no tool-output column. An older binary sharing the
 /// directory would recreate its own schema, so they are not migrated in place:
@@ -126,6 +128,63 @@ pub struct SyncStats {
 
 pub struct Bm25Backend {
     conn: Connection,
+}
+
+// A project/source filter keeps corpus statistics. Switching provider
+// roots changes the corpus itself, so its term frequencies must be isolated.
+fn profile_id() -> String {
+    let mut hash = blake3::Hasher::new();
+    for root in [
+        crate::session::claude_projects_dir(),
+        crate::session::codex_home(),
+        crate::session::user_home()
+            .unwrap_or_default()
+            .join(".cursor"),
+        crate::cursor_ide::cursor_user_dir(),
+        crate::agent_host::grok_home().unwrap_or_default(),
+    ] {
+        // Remove redundant separators and trailing slashes without resolving
+        // symlinks or collapsing ".." through them.
+        let root = std::path::absolute(&root).unwrap_or(root);
+        let normalized: PathBuf = root.components().collect();
+        hash.update(normalized.as_os_str().as_encoded_bytes())
+            .update(&[0]);
+    }
+    hash.finalize().to_hex()[..32].to_owned()
+}
+
+fn profile_dir(profile: &str) -> String {
+    format!("profile-{profile}")
+}
+
+/// When a sandbox needs a temporary copy, prefer this profile's existing
+/// subdirectory over a root index that belongs to another profile.
+pub fn prepare_cache() -> Option<PathBuf> {
+    crate::cache_dir::prepare_profile(INDEX_FILENAME, &profile_dir(&profile_id()))
+}
+
+// All writers of this generation honor the same first-writer binding.
+// Keep the warm path read-only so searches can share a busy index.
+fn owns_index(conn: &Connection, profile: &str) -> Result<bool> {
+    let bound: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='index_profile')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !bound {
+        let tx = begin_immediate(conn)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS index_profile (id INTEGER PRIMARY KEY, profile TEXT NOT NULL)")?;
+        tx.execute(
+            "INSERT OR IGNORE INTO index_profile VALUES (1, ?1)",
+            [profile],
+        )?;
+        tx.commit()?;
+    }
+    Ok(conn.query_row(
+        "SELECT profile = ?1 FROM index_profile WHERE id=1",
+        [profile],
+        |r| r.get(0),
+    )?)
 }
 
 fn session_key(session: &Session) -> String {
@@ -326,11 +385,24 @@ fn sync_corpus(
     rebuild: bool,
     progress: &mut Progress,
 ) -> Result<SyncStats> {
-    backend.sync_with_progress(corpus, rebuild, |done, total| {
+    let start = Instant::now();
+    let result = backend.sync_with_progress(corpus, rebuild, |done, total| {
         if let Some(line) = progress.tick(done, total, Instant::now()) {
             eprint!("{line}");
         }
-    })
+    });
+    if crate::cache_dir::trace_enabled()
+        && let Ok(stats) = &result
+    {
+        eprintln!(
+            "chat-history sync updated={} unchanged={} removed={} ms={}",
+            stats.updated,
+            stats.unchanged,
+            stats.removed,
+            start.elapsed().as_millis()
+        );
+    }
+    result
 }
 
 fn memory_search(
@@ -339,6 +411,9 @@ fn memory_search(
     rebuild: bool,
     progress: &mut Progress,
 ) -> Result<Vec<SearchResult>> {
+    if crate::cache_dir::trace_enabled() {
+        eprintln!("chat-history cache=memory");
+    }
     let mut backend = Bm25Backend::open(None)?;
     sync_corpus(&mut backend, corpus, rebuild, progress)?;
     backend.search(request)
@@ -385,6 +460,13 @@ pub fn search_corpus(
     let Some(dir) = directory else {
         return memory_search(corpus, request, rebuild, &mut progress);
     };
+    let profile = profile_id();
+    let separate = dir.join(profile_dir(&profile));
+    let mut dir = if separate.join(INDEX_FILENAME).is_file() {
+        separate.as_path()
+    } else {
+        dir
+    };
     let mut reset_done = false;
     for attempt in 0..CACHE_MISMATCH_ATTEMPTS {
         let mut backend = match Bm25Backend::open(Some(dir)) {
@@ -404,6 +486,26 @@ pub fn search_corpus(
                 return memory_search(corpus, request, rebuild, &mut progress);
             }
         };
+        match owns_index(&backend.conn, &profile) {
+            Ok(true) => {}
+            Ok(false) if dir != separate => {
+                dir = &separate;
+                continue;
+            }
+            other => {
+                progress.warn(&format!("Warning: cannot verify search cache profile ({other:?}); searching with an in-memory BM25 index."));
+                return memory_search(corpus, request, rebuild, &mut progress);
+            }
+        }
+        if crate::cache_dir::trace_enabled() {
+            let path_id = blake3::hash(dir.as_os_str().as_encoded_bytes()).to_hex();
+            eprintln!(
+                "chat-history cache=disk id={} profile={} selected={}",
+                &path_id[..12],
+                &profile[..12],
+                request.sessions.len()
+            );
+        }
         if let Err(error) = sync_corpus(&mut backend, corpus, rebuild, &mut progress) {
             if error.to_string().starts_with("no such table")
                 && attempt + 1 < CACHE_MISMATCH_ATTEMPTS
@@ -510,12 +612,8 @@ impl Fingerprint {
     }
 }
 
-/// Conversation shapes per Cursor database, read once per sync so that the plan
-/// judges every conversation against one database state; the stamp saved with
-/// a reused digest is that snapshot's stamp, so a write landing during the plan
-/// is seen by the next search, which reloads the shapes. Re-validating on every
-/// load would re-read them once per session whenever Cursor is mid-write. A
-/// parse asks for a `refresh`, which re-reads them if the database moved on.
+/// One snapshot for the plan and one per parse batch. An unstamped
+/// snapshot may guide this batch, but can never certify a durable digest.
 #[derive(Default)]
 struct CursorShapes(Mutex<HashMap<PathBuf, Option<Arc<ConversationShapes>>>>);
 
@@ -523,13 +621,7 @@ impl CursorShapes {
     fn load(&self, db: &Path, refresh: bool) -> Option<Arc<ConversationShapes>> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(loaded) = map.get(db) {
-            let stale = refresh
-                && loaded.as_ref().is_none_or(|s| {
-                    s.stamp.is_none() || s.stamp != crate::catalog::fingerprint(db, true)
-                });
-            if !stale {
-                return loaded.clone();
-            }
+            return loaded.clone();
         }
         // The plan starts from the snapshot discovery took; a parse that asks
         // for a refresh gets the database as it is now.
@@ -693,6 +785,30 @@ fn fingerprint(
         cursor,
         tail: previous.and_then(|p| p.tail.clone()),
     })
+}
+
+// A metadata-only invalidation can touch thousands of tiny SDK logs.
+// Validate all bytes, all extracted fields and the stamp across the read.
+// The caller updates only the fingerprint using a compare-and-swap.
+fn unchanged_small_claude(
+    session: &Session,
+    now: &Fingerprint,
+    previous: &Fingerprint,
+    shapes: &CursorShapes,
+) -> bool {
+    if session.source != "claude" || previous.version != EXTRACTION_VERSION {
+        return false;
+    }
+    let (Some(tail), Some(old)) = (&previous.tail, &previous.signature) else {
+        return false;
+    };
+    let Ok((saved, _, _)) = serde_json::from_str::<(Session, String, Option<()>)>(old) else {
+        return false;
+    };
+    &saved == session
+        && tail.covers_unchanged_file(Path::new(&session.file))
+        && fingerprint(session, Some(previous), shapes, false)
+            .is_some_and(|after| now.matches(&after))
 }
 
 /// The transcript, or for IDE rows the shared database, was modified inside
@@ -867,7 +983,9 @@ impl Bm25Backend {
                 let before = fingerprint(session, previous, &shapes, false);
                 let skip = !rebuild
                     && match (before.as_ref(), previous) {
-                        (Some(now), Some(then)) => now.matches(then),
+                        (Some(now), Some(then)) => {
+                            now.matches(then) || unchanged_small_claude(session, now, then, &shapes)
+                        }
                         // The file was modified moments ago and is still being
                         // written (the calling conversation always is, its
                         // harness appends the search command just before
@@ -892,7 +1010,10 @@ impl Bm25Backend {
             .filter(|(_, _, parse)| !parse)
             .filter_map(|(key, stamp, _)| {
                 let stamp = stamp.as_ref()?;
-                stamp.cursor.as_ref()?.observed.as_ref()?;
+                let cursor = stamp.cursor.as_ref().is_some_and(|c| c.observed.is_some());
+                if !cursor && stamp.signature == fingerprints.get(key)?.signature {
+                    return None;
+                }
                 let stamp = serde_json::to_string(stamp).ok()?;
                 (existing.get(key) != Some(&stamp)).then_some((key, stamp))
             })
@@ -913,6 +1034,24 @@ impl Bm25Backend {
             gone
         };
         let todo: Vec<usize> = (0..corpus.len()).filter(|&i| plan[i].2).collect();
+        if crate::cache_dir::trace_enabled() {
+            let new = plan
+                .iter()
+                .filter(|(key, _, _)| !existing.contains_key(key))
+                .count();
+            let deferred = plan
+                .iter()
+                .filter(|(_, stamp, parse)| !parse && stamp.is_none())
+                .count();
+            eprintln!(
+                "chat-history plan corpus={} existing={} new={new} parse={} restamp={} deferred={deferred} remove={} rebuild={rebuild}",
+                corpus.len(),
+                existing.len(),
+                todo.len(),
+                restamp.len(),
+                removed.len()
+            );
+        }
         let mut stats = SyncStats {
             unchanged: corpus.len() - todo.len(),
             ..SyncStats::default()
@@ -1001,6 +1140,7 @@ impl Bm25Backend {
                     (newest.is_none_or(|n| n < tail.messages + 2)).then_some(tail)
                 })
                 .collect();
+            let batch_shapes = CursorShapes::default();
             let prepared: Vec<_> = need
                 .par_iter()
                 .zip(resume.par_iter())
@@ -1040,7 +1180,7 @@ impl Bm25Backend {
                         }
                     };
                     let unreadable = matches!(parsed, Parsed::Unreadable);
-                    let mut after = fingerprint(session, before.as_ref(), &shapes, true);
+                    let mut after = fingerprint(session, before.as_ref(), &batch_shapes, true);
                     if let Some(after) = after.as_mut() {
                         after.tail = parsed.tail().cloned();
                     }
@@ -2311,6 +2451,29 @@ fn excerpts(conn: &Connection, expr: &str, ids: &[i64]) -> Result<HashMap<i64, S
 mod tests {
     use super::Progress;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_writing_cursor_database_is_scanned_once_per_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.vscdb");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE composerHeaders(composerId TEXT PRIMARY KEY,value TEXT);
+                           CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value BLOB);",
+        )
+        .unwrap();
+        let batch = super::CursorShapes::default();
+        let first = batch.load(&path, true).unwrap();
+        assert!(first.stamp.is_none());
+        for _ in 0..48 {
+            assert!(std::sync::Arc::ptr_eq(
+                &first,
+                &batch.load(&path, true).unwrap()
+            ));
+        }
+        let next = super::CursorShapes::default().load(&path, true).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &next));
+    }
 
     #[test]
     fn sync_batches_are_bounded_by_session_count_and_source_bytes() {

@@ -110,7 +110,7 @@ fn search(tmp: &TempDir, query: &str) -> String {
 }
 
 fn stored_stamp(tmp: &TempDir) -> Value {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     let raw: String = conn
         .query_row(
             "SELECT fingerprint FROM sessions WHERE key LIKE ?1",
@@ -122,7 +122,7 @@ fn stored_stamp(tmp: &TempDir) -> Value {
 }
 
 fn set_verified(tmp: &TempDir, verified_ms: u64) {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     conn.execute(
         "UPDATE sessions SET fingerprint = json_set(fingerprint, '$.cursor.verified', ?2) WHERE key LIKE ?1",
         rusqlite::params![format!("[\"cursor-ide\",\"{ID}\"%"), verified_ms],

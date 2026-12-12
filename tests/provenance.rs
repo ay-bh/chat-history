@@ -550,7 +550,7 @@ fn a_tool_result_without_text_keeps_its_position() {
 /// The stored messages of a session in the on-disk BM25 index, as
 /// (rowid, payload) pairs in ordinal order.
 fn stored_messages(tmp: &TempDir, id: &str) -> Vec<(i64, String)> {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     let mut stmt = conn
         .prepare("SELECT id, payload FROM messages WHERE session_key LIKE ?1 ORDER BY ordinal")
         .unwrap();

@@ -500,11 +500,19 @@ fn main() {
             | Some(Commands::Find { .. })
     );
     let bm25_search = matches!(&cli.command, Some(Commands::Search { .. }));
+    let discovery = std::time::Instant::now();
     let mut sessions = if id_lookup || bm25_search {
         load_sessions(None)
     } else {
         load_sessions(cli.source.map(Source::as_str))
     };
+    if chat_history::cache_dir::trace_enabled() {
+        eprintln!(
+            "chat-history discovery sessions={} ms={}",
+            sessions.len(),
+            discovery.elapsed().as_millis()
+        );
+    }
     // Stable collection statistics and freshness across project/source filters.
     let search_corpus = bm25_search.then(|| sessions.clone());
     if !cli.sidechains {
@@ -605,7 +613,7 @@ fn main() {
             } else {
                 cache_dir
                     .filter(|p| !p.as_os_str().is_empty())
-                    .or_else(|| chat_history::cache_dir::prepare(search_index::INDEX_FILENAME))
+                    .or_else(search_index::prepare_cache)
             };
             let result = search_index::search_corpus(
                 search_corpus.as_deref().unwrap_or(&sessions),

@@ -83,7 +83,7 @@ fn search(tmp: &TempDir, query: &str) -> String {
 }
 
 fn stamp(tmp: &TempDir) -> Value {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     let raw: String = conn
         .query_row(
             "SELECT fingerprint FROM sessions WHERE key LIKE ?1",
@@ -95,7 +95,7 @@ fn stamp(tmp: &TempDir) -> Value {
 }
 
 fn stored_ids(tmp: &TempDir) -> Vec<i64> {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
     let mut stmt = conn
         .prepare("SELECT id FROM messages WHERE session_key LIKE ?1 ORDER BY ordinal")
         .unwrap();
@@ -408,7 +408,7 @@ fn a_stamp_from_another_extraction_version_is_parsed_from_the_start() {
     assert!(!search(&tmp, "fulmarword").is_empty());
     let before = stored_ids(&tmp);
     {
-        let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v3.db")).unwrap();
+        let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
         conn.execute(
             "UPDATE sessions SET fingerprint = json_set(fingerprint, '$.version', 1) WHERE key LIKE ?1",
             [format!("[\"claude\",\"{ID}\"%")],
@@ -435,4 +435,47 @@ fn a_stamp_from_another_extraction_version_is_parsed_from_the_start() {
         Some(1),
         "restamped with the current version"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn metadata_churn_only_restamps_verified_small_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let path = write(
+        &tmp,
+        &[
+            ("user", json!("question")),
+            ("assistant", json!("dunlinone")),
+        ],
+    );
+    thread::sleep(QUIET);
+    assert!(search(&tmp, "dunlinone").contains(ID));
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode ^ 0o200)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    thread::sleep(QUIET);
+    let result = command(&tmp)
+        .env("CHAT_HISTORY_TRACE", "1")
+        .args(["search", "dunlinone", "--json"])
+        .output()
+        .unwrap();
+    let trace = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        trace.contains("parse=0 restamp=1") && trace.contains("updated=0"),
+        "{trace}"
+    );
+    assert!(!trace.contains("dunlinone") && !trace.contains(tmp.path().to_str().unwrap()));
+    let old = fs::metadata(&path).unwrap().modified().unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("dunlinone", "dunlintwo")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    thread::sleep(QUIET);
+    assert!(search(&tmp, "dunlintwo").contains(ID));
+    assert!(!search(&tmp, "dunlinone").contains(ID));
 }

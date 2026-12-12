@@ -116,7 +116,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Session {
     pub source: String,
     pub id: String,
@@ -947,6 +947,46 @@ fn claude_times(path: &Path, started: Option<String>) -> (String, String, String
     (created, modified, date)
 }
 
+#[derive(Default)]
+struct ClaudeFiles {
+    indexes: Vec<PathBuf>,
+    transcripts: Vec<PathBuf>,
+    subagents: Vec<PathBuf>,
+}
+
+// Collect legacy indexes at any depth in the same walk that finds normal
+// transcripts. Only immediate project children are primary transcripts.
+fn claude_files(base: &Path) -> ClaudeFiles {
+    let mut found = ClaudeFiles::default();
+    let mut dirs = vec![(base.to_path_buf(), 0usize)];
+    let mut links = HashSet::new();
+    while let Some((dir, depth)) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let kind = entry.file_type().ok();
+            let link = kind.is_some_and(|t| t.is_symlink());
+            if kind.is_some_and(|t| t.is_dir()) || ((link || kind.is_none()) && path.is_dir()) {
+                if link && !path.canonicalize().is_ok_and(|p| links.insert(p)) {
+                    continue;
+                }
+                if depth == 1 {
+                    found.subagents.push(path.join("subagents"));
+                }
+                dirs.push((path, depth + 1));
+            } else if entry.file_name() == "sessions-index.json" {
+                found.indexes.push(path);
+            } else if depth == 1 && path.extension().is_some_and(|ext| ext == "jsonl") {
+                found.transcripts.push(path);
+            }
+        }
+    }
+    found.indexes.sort_unstable();
+    found
+}
+
 pub fn load_claude_sessions() -> Vec<Session> {
     let base = claude_projects_dir();
     if !base.exists() {
@@ -956,11 +996,8 @@ pub fn load_claude_sessions() -> Vec<Session> {
     let mut indexed_ids = HashSet::new();
     let mut metadata_only = Vec::new();
 
-    for idx_path in glob::glob(&format!("{}/**/sessions-index.json", base.display()))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let files = claude_files(&base);
+    for idx_path in files.indexes {
         let Some(index) =
             crate::catalog::read::<IndexFile>("claude", "legacy-index", &idx_path, false, || {
                 let mut index: IndexFile =
@@ -1005,73 +1042,54 @@ pub fn load_claude_sessions() -> Vec<Session> {
         }
     }
 
-    if let Ok(entries) = fs::read_dir(&base) {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            if let Ok(files) = fs::read_dir(&dir) {
-                for f in files.flatten() {
-                    let path = f.path();
-                    if path.is_dir() {
-                        push_claude_subagents(&path.join("subagents"), &mut sessions);
-                        continue;
-                    }
-                    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                        continue;
-                    }
-                    let sid = path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    if indexed_ids.contains(&sid) || sid.starts_with("agent-") {
-                        continue;
-                    }
-                    let (cwd, branch, summary, first, started) = crate::catalog::read(
-                        "claude",
-                        CLAUDE_TRANSCRIPT_KIND,
-                        &path,
-                        false,
-                        || {
-                            fs::File::open(&path).ok()?;
-                            let head = read_claude_head(&path);
-                            Some((
-                                head.cwd,
-                                head.branch,
-                                claude_ai_title(&path).unwrap_or_default(),
-                                claude_first_prompt(&path),
-                                head.started,
-                            ))
-                        },
-                    )
-                    .unwrap_or_default();
-                    let (created, modified, date) = claude_times(&path, started);
-                    let project = cwd.unwrap_or_else(|| {
-                        dir.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .replace('-', "/")
-                    });
-                    sessions.push(Session {
-                        source: "claude".into(),
-                        id: sid,
-                        summary,
-                        first_prompt: first,
-                        created,
-                        modified,
-                        date,
-                        messages: 0,
-                        branch: branch.unwrap_or_default(),
-                        project,
-                        file: path.to_string_lossy().to_string(),
-                        is_sidechain: false,
-                        also_ide: false,
-                    });
-                }
-            }
+    for dir in files.subagents {
+        push_claude_subagents(&dir, &mut sessions);
+    }
+    for path in files.transcripts {
+        let sid = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if indexed_ids.contains(&sid) || sid.starts_with("agent-") {
+            continue;
         }
+        let (cwd, branch, summary, first, started) =
+            crate::catalog::read("claude", CLAUDE_TRANSCRIPT_KIND, &path, false, || {
+                fs::File::open(&path).ok()?;
+                let head = read_claude_head(&path);
+                Some((
+                    head.cwd,
+                    head.branch,
+                    claude_ai_title(&path).unwrap_or_default(),
+                    claude_first_prompt(&path),
+                    head.started,
+                ))
+            })
+            .unwrap_or_default();
+        let (created, modified, date) = claude_times(&path, started);
+        let project = cwd.unwrap_or_else(|| {
+            path.parent()
+                .and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy()
+                .replace('-', "/")
+        });
+        sessions.push(Session {
+            source: "claude".into(),
+            id: sid,
+            summary,
+            first_prompt: first,
+            created,
+            modified,
+            date,
+            messages: 0,
+            branch: branch.unwrap_or_default(),
+            project,
+            file: path.to_string_lossy().to_string(),
+            is_sidechain: false,
+            also_ide: false,
+        });
     }
     // Retain legacy titles without transcripts when no live copy supersedes them.
     if !metadata_only.is_empty() {
@@ -2121,6 +2139,19 @@ pub struct ClaudeTail {
     pub messages: usize,
     pub skip_next_assistant: bool,
     pub history_calls: Vec<String>,
+}
+
+impl ClaudeTail {
+    /// The saved head hash covers the entire file for small, complete logs.
+    /// A change to ctime alone can then be verified without re-indexing.
+    pub(crate) fn covers_unchanged_file(&self, path: &Path) -> bool {
+        self.offset <= TAIL_HEAD_BYTES
+            && fs::File::open(path).is_ok_and(|mut file| {
+                file.metadata().is_ok_and(|m| m.len() == self.offset)
+                    && read_span(&mut file, 0, self.offset)
+                        .is_ok_and(|bytes| tail_hash(&bytes) == self.head)
+            })
+    }
 }
 
 const TAIL_HEAD_BYTES: u64 = 1024;

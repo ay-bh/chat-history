@@ -200,8 +200,15 @@ impl Catalog {
         }
         let mut entries = HashMap::new();
         {
+            // Keep obsolete kinds available to older binaries without loading
+            // their values or revisiting every parent on flush.
             let mut stmt = conn
-                .prepare("SELECT key, source, fingerprint, value FROM metadata WHERE source = ?1")
+                .prepare(
+                    r#"SELECT key, source, fingerprint, value FROM metadata WHERE source = ?1
+                       AND (source != 'claude' OR
+                            (key NOT LIKE '["claude","transcript",%' AND
+                             key NOT LIKE '["claude","transcript-v2",%'))"#,
+                )
                 .ok()?;
             for source in sources {
                 let rows = stmt

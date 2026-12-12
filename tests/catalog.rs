@@ -270,6 +270,46 @@ fn disabled_cache_does_not_create_files_and_corrupt_cache_does_not_break_command
 }
 
 #[test]
+fn nested_legacy_indexes_survive_discovery_and_retired_kinds_stay_dormant() {
+    let tmp = TempDir::new().unwrap();
+    let path = claude(&tmp, "live", "Original");
+    let index = path
+        .parent()
+        .unwrap()
+        .join("aux/deeper/sessions-index.json");
+    write(
+        &index,
+        &json!({"entries":[{"sessionId":ID,"fullPath":path,
+        "summary":"Nested legacy title","created":"2026-09-12T00:00:00Z"}]})
+        .to_string(),
+    );
+    let args = ["--source", "claude"];
+    assert!(same_as_uncached(&tmp, &args).contains("Nested legacy title"));
+    let db = Connection::open(tmp.path().join("cache/catalog-v1.db")).unwrap();
+    let retired = json!([
+        "claude",
+        "transcript-v2",
+        path.parent().unwrap().join("gone.jsonl")
+    ])
+    .to_string();
+    db.execute(
+        "INSERT INTO metadata VALUES (?1,'claude','old','{}')",
+        [&retired],
+    )
+    .unwrap();
+    output(&tmp, &args, true);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM metadata WHERE key=?1",
+            [retired],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn legacy_index_changes_refresh_without_caching_unbounded_prompts() {
     let tmp = TempDir::new().unwrap();
     let transcript = claude(&tmp, "one", "Transcript title");

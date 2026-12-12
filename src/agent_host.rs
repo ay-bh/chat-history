@@ -18,7 +18,7 @@ const SOURCE: &str = Source::GrokDesktop.as_str();
 /// Invalidates both cached summaries and indexed messages when decoding changes.
 pub(crate) const PROMPT_VERSION: &str = "desktop-prompts-v5";
 
-fn grok_home() -> Option<PathBuf> {
+pub(crate) fn grok_home() -> Option<PathBuf> {
     std::env::var_os("GROK_HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)

@@ -191,9 +191,15 @@ Cursor Agent chats found in both transcript and IDE data are shown once as `curs
 
 chat-history reads the transcripts the agents keep; it does not archive them. **Claude Code deletes CLI session transcripts 30 days after their last activity by default**, and they then disappear from chat-history too. To keep them, raise the limit in `~/.claude/settings.json`, for example `"cleanupPeriodDays": 3650`. Codex and Cursor keep their history until you delete it (Codex compresses older sessions, which chat-history reads).
 
+### Diagnosing search refreshes
+
+Set `CHAT_HISTORY_TRACE=1` for aggregate discovery and sync timings on stderr. Leave it unset, empty or set to `0` to disable tracing. The trace distinguishes disk and memory, reports a hashed directory ID and profile ID, and counts new, deferred, reparsed, restamped and removed sessions. Restamping updates metadata without replacing the indexed messages. The trace omits queries, paths and transcript text.
+
+Changing provider roots can change BM25 rankings. The first profile uses `search-v4.db` at the cache root. Additional profiles get separate subdirectories. The first search builds a fresh index per profile. Older binaries can keep using `search-v3.db` without affecting the new rankings.
+
 ### Metadata cache
 
-Session discovery caches titles, first-prompt previews, and other extracted metadata from unchanged sources in `~/.chat-history/cache/catalog-v1.db`. This metadata cache does not store transcripts. BM25 uses a separate, disposable `search-v3.db` containing message text and full-text postings; it refreshes only changed sessions. Search results themselves are not cached. Discovery and workspace/store checks remain live, so added or deleted transcripts still appear immediately. On one local profile, a warm Claude extraction fell from about 300ms to 10ms.
+Session discovery caches titles, first-prompt previews, and other extracted metadata from unchanged sources in `~/.chat-history/cache/catalog-v1.db`. This metadata cache does not store transcripts. BM25 uses a separate, disposable `search-v4.db` containing message text and full-text postings; it refreshes only changed sessions. Search results themselves are not cached. Discovery and workspace/store checks remain live, so added or deleted transcripts still appear immediately. On one local profile, a warm Claude extraction fell from about 300ms to 10ms.
 
 The cache tracks file metadata and SQLite WAL/journal changes. Unavailable, corrupt, or locked caches fall back to reading the sources. If the default directory is not writable, for example inside an agent sandbox, both caches move to a user-private copy under the temp directory (see [Running inside agent sandboxes](#running-inside-agent-sandboxes)). Set `CHAT_HISTORY_NO_CACHE=1` to bypass it or `CHAT_HISTORY_CACHE_DIR` to move it; deleting the cache rebuilds it on the next command. New cache directories and databases are user-private on Unix.
 

@@ -1696,7 +1696,7 @@ fn opening_the_index_empties_a_previous_generation_unused_for_a_week_in_place() 
     for path in &old {
         age(path, 8);
     }
-    assert_eq!(INDEX_FILENAME, "search-v3.db");
+    assert_eq!(INDEX_FILENAME, "search-v4.db");
     drop(Bm25Backend::open(Some(&dir)).unwrap());
     assert!(dir.join(INDEX_FILENAME).exists());
     for path in &old {
@@ -1960,4 +1960,113 @@ fn a_locked_cursor_database_keeps_its_indexed_messages() {
     index.sync(&corpus, false).unwrap();
     assert!(!search(&mut index, &corpus, "lockedbefore", 10).is_empty());
     assert!(!search(&mut index, &corpus, "lockedafter", 10).is_empty());
+}
+
+#[test]
+fn a_shared_cache_keeps_provider_profiles_ranked_independently() {
+    let tmp = TempDir::new().unwrap();
+    for profile in ["a", "b"] {
+        let dir = tmp.path().join(profile).join("projects/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let terms = if profile == "a" {
+            vec!["albatross", "kestrel", "kestrel", "other", "other", "other"]
+        } else {
+            vec!["albatross"; 20]
+        };
+        for (n, term) in terms.iter().enumerate() {
+            write_messages(
+                &dir.join(format!("{profile}0000000-2222-4333-8444-{n:012}.jsonl")),
+                &[&format!("investigate the {term} today")],
+            );
+        }
+    }
+    let run = |profile: &str, extra: &[&str]| {
+        let result = command(&tmp)
+            .env("CLAUDE_CONFIG_DIR", tmp.path().join(profile))
+            .args(["search", "albatross kestrel", "--json", "--limit", "2"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(json["count"], 2);
+        json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["session_id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let baseline = run("a", &["--no-cache"]);
+    assert_eq!(run("a", &[]), baseline);
+    assert_ne!(run("b", &[]), baseline);
+    assert_eq!(run("a", &[]), baseline);
+    assert_eq!(run("a", &["--rebuild-index"]), baseline);
+}
+
+#[test]
+fn legacy_writers_cannot_change_rankings_or_share_the_current_index() {
+    let tmp = TempDir::new().unwrap();
+    cli_fixture(&tmp);
+    let dir = tmp.path().join("cache");
+    fs::create_dir(&dir).unwrap();
+    let old = dir.join("search-v3.db");
+    let run = |root: &str, trace: &str| {
+        let out = command(&tmp)
+            .env("CHAT_HISTORY_CACHE_DIR", &dir)
+            .env("CODEX_HOME", tmp.path().join(root))
+            .env("CHAT_HISTORY_TRACE", trace)
+            .args(["search", "uniquecli", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("chat-history plan"), "{stderr}");
+        assert!(!stderr.contains("chat-history cache"), "{stderr}");
+        assert!(!stderr.contains("corrupt"), "{stderr}");
+        out.stdout
+    };
+    for data in ["previous client", "later write by previous client"] {
+        fs::write(&old, data).unwrap();
+        assert_eq!(run("codex", "0"), run("codex/", ""));
+        assert_eq!(fs::read_to_string(&old).unwrap(), data);
+    }
+    assert!(dir.join(INDEX_FILENAME).is_file());
+    assert!(
+        !fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("profile-"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fallback_seeds_the_secondary_profile_without_copying_the_primary() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    cli_fixture(&tmp);
+    let home = tmp.path().join(".chat-history/cache");
+    let fallback = tmp.path().join("fallback-root/cache");
+    let run = |root: &str| {
+        let out = command(&tmp)
+            .env("CODEX_HOME", tmp.path().join(root))
+            .env("CHAT_HISTORY_TRACE", "1")
+            .args(["search", "uniquecli", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    run("a");
+    run("b");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).unwrap();
+    let stderr = run("b");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(stderr.contains("cache_root=fallback"), "{stderr}");
+    assert!(
+        stderr.contains("existing=1") && stderr.contains("parse=0"),
+        "{stderr}"
+    );
+    assert!(!fallback.join(INDEX_FILENAME).exists());
 }
