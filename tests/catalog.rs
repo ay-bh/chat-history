@@ -270,49 +270,111 @@ fn disabled_cache_does_not_create_files_and_corrupt_cache_does_not_break_command
 }
 
 #[test]
-fn nested_legacy_indexes_survive_discovery_and_retired_kinds_stay_dormant() {
+fn retired_claude_previews_are_pruned_without_touching_other_kinds() {
     let tmp = TempDir::new().unwrap();
     let path = claude(&tmp, "live", "Original");
+    let args = ["--source", "claude"];
+    output(&tmp, &args, true);
+    let db = Connection::open(tmp.path().join("cache/catalog-v1.db")).unwrap();
+    let gone = path.with_file_name("gone.jsonl");
+    for (source, kind, file) in [
+        ("claude", "transcript", &gone),
+        ("claude", "transcript-v2", &path),
+        ("claude", "transcript-v4", &path),
+        ("codex", "transcript-v2", &path),
+    ] {
+        db.execute(
+            "INSERT INTO metadata VALUES (?1,?2,'old','preview')",
+            params![json!([source, kind, file]).to_string(), source],
+        )
+        .unwrap();
+    }
+    output(&tmp, &args, true);
+    let mut stmt = db
+        .prepare("SELECT key FROM metadata WHERE value='preview' ORDER BY key")
+        .unwrap();
+    let kept: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            json!(["claude", "transcript-v4", path]).to_string(),
+            json!(["codex", "transcript-v2", path]).to_string()
+        ]
+    );
+}
+
+#[test]
+fn resumed_claude_transcript_wins_over_a_nested_legacy_index() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join(format!("claude/projects/live/{ID}.jsonl"));
+    let user = json!({"type":"user","timestamp":"2019-01-01T12:00:00Z",
+        "message":{"role":"user","content":"Real first prompt"}});
+    let title = json!({"type":"ai-title","aiTitle":"Current title"});
+    write(&path, &format!("{user}\n{title}\n"));
     let index = path
         .parent()
         .unwrap()
         .join("aux/deeper/sessions-index.json");
+    let entry = |child| {
+        json!({"entries":[{"sessionId":ID, "fullPath":path,
+        "summary":"Outdated title","firstPrompt":"Stale prompt","messageCount":99,
+        "created":"2019-01-01T00:00:00Z","modified":"2019-01-02T00:00:00Z","isSidechain":child}]})
+        .to_string()
+    };
+    write(&index, &entry(false));
+    let args = ["--source", "claude", "--from", "2020-01-01", "-v"];
+    let text = same_as_uncached(&tmp, &args);
+    assert!(
+        text.contains("Current title") && text.contains("1 sessions"),
+        "{text}"
+    );
+    assert!(!text.contains("Outdated title") && !text.contains("99 msgs"));
+    // An older index can still point at the same file.
     write(
-        &index,
-        &json!({"entries":[{"sessionId":ID,"fullPath":path,
-        "summary":"Nested legacy title","created":"2026-09-12T00:00:00Z"}]})
+        &path.parent().unwrap().join("sessions-index.json"),
+        &entry(true),
+    );
+    assert!(
+        !String::from_utf8(output(&tmp, &args, true))
+            .unwrap()
+            .contains(ID)
+    );
+    let all = String::from_utf8(output(&tmp, &["--sidechains", "-v"], true)).unwrap();
+    assert!(all.contains(ID) && all.contains("1 sessions"), "{all}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_claude_profile_does_not_expose_a_child_as_a_second_session() {
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, tmp.path().join("claude")).unwrap();
+    let path = claude(&tmp, "one", "Child title");
+    write(
+        &path.parent().unwrap().join("sessions-index.json"),
+        &json!({"entries":[{"sessionId":ID, "fullPath":path.canonicalize().unwrap(),
+            "isSidechain":true}]})
         .to_string(),
     );
-    let args = ["--source", "claude"];
-    assert!(same_as_uncached(&tmp, &args).contains("Nested legacy title"));
-    let db = Connection::open(tmp.path().join("cache/catalog-v1.db")).unwrap();
-    let retired = json!([
-        "claude",
-        "transcript-v2",
-        path.parent().unwrap().join("gone.jsonl")
-    ])
-    .to_string();
-    db.execute(
-        "INSERT INTO metadata VALUES (?1,'claude','old','{}')",
-        [&retired],
-    )
-    .unwrap();
-    output(&tmp, &args, true);
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM metadata WHERE key=?1",
-            [retired],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        1
+    let normal = String::from_utf8(output(&tmp, &["--source", "claude", "-v"], true)).unwrap();
+    assert!(!normal.contains(ID));
+    let all = String::from_utf8(output(&tmp, &["--sidechains", "-v"], true)).unwrap();
+    assert!(
+        all.contains("1 sessions") && all.contains("Child title"),
+        "{all}"
     );
 }
 
 #[test]
 fn legacy_index_changes_refresh_without_caching_unbounded_prompts() {
     let tmp = TempDir::new().unwrap();
-    let transcript = claude(&tmp, "one", "Transcript title");
+    // A legacy summary still fills a gap when the live log has no title.
+    let transcript = claude(&tmp, "one", "");
     let index = transcript.parent().unwrap().join("sessions-index.json");
     let entry = |summary: &str| {
         json!({"entries":[{"sessionId":ID,
@@ -338,7 +400,9 @@ fn legacy_index_changes_refresh_without_caching_unbounded_prompts() {
         .unwrap();
     assert_eq!(sources, "claude");
     fs::remove_file(&index).unwrap();
-    assert!(same_as_uncached(&tmp, &["--source", "claude"]).contains("Transcript title"));
+    assert!(
+        same_as_uncached(&tmp, &["--source", "claude"]).contains("Investigate the metadata cache")
+    );
 }
 
 #[test]

@@ -38,7 +38,7 @@ const RECLAIMED_SIZE: u64 = 64 * 1024;
 const RECLAIM_TIMEOUT: Duration = Duration::from_millis(250);
 // Bump for parser, timestamp, chunking or tokenization changes that require
 // re-extracting unchanged sources without changing the relational schema.
-const EXTRACTION_VERSION: u32 = 4;
+const EXTRACTION_VERSION: u32 = 5;
 const MAX_ANALYZER_TOKENS: usize = 128;
 const MAX_PHRASE_TOKENS: usize = 32;
 const MAX_PASSAGE_CHARS: usize = 1600;
@@ -599,9 +599,6 @@ struct Fingerprint {
     /// can continue from there.
     #[serde(default)]
     tail: Option<ClaudeTail>,
-    // Only Claude logs with prior history calls need the mixed-result migration.
-    #[serde(default)]
-    split_results: bool,
 }
 
 impl Fingerprint {
@@ -780,7 +777,6 @@ fn fingerprint(
     .ok()?;
     Some(Fingerprint {
         version: EXTRACTION_VERSION,
-        split_results: true,
         signature: Some(signature),
         cursor,
         tail: previous.and_then(|p| p.tail.clone()),
@@ -961,19 +957,7 @@ impl Bm25Backend {
         let shapes = CursorShapes::default();
         let fingerprints: HashMap<_, Fingerprint> = existing
             .iter()
-            .filter_map(|(k, v)| {
-                let stamp: Fingerprint = serde_json::from_str(v).ok()?;
-                if !stamp.split_results
-                    && stamp
-                        .tail
-                        .as_ref()
-                        .is_some_and(|t| !t.history_calls.is_empty())
-                {
-                    // An old tail would retain any incorrectly omitted result.
-                    return None;
-                }
-                Some((k.clone(), stamp))
-            })
+            .filter_map(|(k, v)| serde_json::from_str(v).ok().map(|stamp| (k.clone(), stamp)))
             .collect();
         let plan: Vec<(String, Option<Fingerprint>, bool)> = corpus
             .par_iter()
@@ -1559,7 +1543,6 @@ fn extract_parsed(
                 .is_some_and(|(a, b)| a.matches(b));
             let mut stamp = after.unwrap_or(Fingerprint {
                 version: EXTRACTION_VERSION,
-                split_results: true,
                 signature: None,
                 cursor: None,
                 tail: None,
@@ -1662,7 +1645,6 @@ fn extract_session(
             || empty_parse_is_durable(session));
     let mut stamp = after.unwrap_or(Fingerprint {
         version: EXTRACTION_VERSION,
-        split_results: true,
         signature: None,
         cursor: None,
         tail: None,

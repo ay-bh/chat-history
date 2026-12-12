@@ -117,8 +117,8 @@ changing a project or source filter does not change collection statistics.
 Unix ctime/inode/mode and two-second racy-file policy. SQLite WAL and journal
 files are included. Non-Unix filesystems lack the ctime and inode checks, so a
 same-size edit with a restored mtime can require `--rebuild-index` there.
-Fingerprints are versioned objects; older serialized arrays trigger a one-time
-conservative refresh.
+When the extraction version changes, the next sync reparses each transcript
+from the start, ignoring byte offsets saved by the previous parser.
 
 A transcript modified inside that window is still being written. If the index
 already holds it, its rows are kept as they are and it is parsed again by the
