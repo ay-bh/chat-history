@@ -195,7 +195,7 @@ chat-history reads the transcripts the agents keep; it does not archive them. **
 
 Set `CHAT_HISTORY_TRACE=1` for aggregate discovery and sync timings on stderr. Leave it unset, empty or set to `0` to disable tracing. The trace distinguishes disk and memory, reports a hashed directory ID and profile ID, and counts new, deferred, reparsed, restamped and removed sessions. Restamping updates metadata without replacing the indexed messages. The trace omits queries, paths and transcript text.
 
-Changing provider roots can change BM25 rankings. The first profile uses `search-v4.db` at the cache root. Additional profiles get separate subdirectories. The first search builds a fresh index per profile. Older binaries can keep using `search-v3.db` without affecting the new rankings.
+Changing provider roots can change BM25 rankings. The first profile uses `search-v4.db` at the cache root. Additional profiles get separate subdirectories. The first search builds a fresh index per profile. Older binaries can keep using `search-v3.db` without affecting the new rankings; once it has gone unused for a week, it is emptied to free the space.
 
 ### Metadata cache
 

@@ -1689,7 +1689,7 @@ fn opening_the_index_empties_a_previous_generation_unused_for_a_week_in_place() 
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("index");
     fs::create_dir(&dir).unwrap();
-    let old: Vec<_> = ["search-v1.db", "search-v2.db"]
+    let old: Vec<_> = ["search-v1.db", "search-v2.db", "search-v3.db"]
         .into_iter()
         .map(|name| previous_generation_named(&dir, name))
         .collect();

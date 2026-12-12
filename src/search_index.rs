@@ -25,13 +25,14 @@ use std::time::{Duration, Instant, SystemTime};
 pub type SearchError = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, SearchError>;
 // v3 is still writable by clients that ignore profile ownership. Never
-// adopt, seed from or reclaim their shared database.
+// adopt or seed from their shared database.
 pub const INDEX_FILENAME: &str = "search-v4.db";
 /// Earlier generations have another schema: v1 wrote full-text rows through
-/// an insert trigger, v2 had no tool-output column. An older binary sharing the
-/// directory would recreate its own schema, so they are not migrated in place:
-/// a new file is used and the old one emptied once idle.
-const PREVIOUS_INDEX_FILENAMES: [&str; 2] = ["search-v1.db", "search-v2.db"];
+/// an insert trigger, v2 had no tool-output column, v3 had no profile owner. An
+/// older binary sharing the directory would recreate its own schema, so they
+/// are not migrated in place: a new file is used and the old one emptied once
+/// idle.
+const PREVIOUS_INDEX_FILENAMES: [&str; 3] = ["search-v1.db", "search-v2.db", "search-v3.db"];
 const PREVIOUS_INDEX_GRACE: Duration = Duration::from_secs(7 * 86_400);
 /// An emptied database is a few pages; anything at or below this is done.
 const RECLAIMED_SIZE: u64 = 64 * 1024;
