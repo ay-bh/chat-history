@@ -1115,3 +1115,29 @@ fn ide_child_classification_survives_merging_into_a_transcript() {
             .stdout(predicate::str::contains(ID));
     }
 }
+
+#[test]
+fn ide_listing_honors_child_flags_from_the_agent_store() {
+    let tmp = TempDir::new().unwrap();
+    let store = cli_store(&tmp, true);
+    let path = store.join("meta.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    meta["isSubagent"] = json!(true);
+    fs::write(path, meta.to_string()).unwrap();
+    ide_db_with_bubble(&tmp, true);
+    for args in [&["-v"][..], &["search", "uniquecache", "--json"]] {
+        command(&tmp)
+            .args(["--source", "cursor-ide"])
+            .args(args)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID).not());
+        command(&tmp)
+            .args(["--source", "cursor-ide"])
+            .args(args)
+            .arg("--sidechains")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID));
+    }
+}

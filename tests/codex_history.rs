@@ -534,6 +534,15 @@ fn recent_compression_is_not_recent_activity() {
         &dir.join(format!("rollout-2020-01-01T01-00-00-{id}.jsonl.zst")),
         &rollout(id, start, &[(start, "old narwhal", "Done.")]),
     );
+    let db = rusqlite::Connection::open(h.join(".codex/state_5.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, title TEXT)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1,'quokka ledger migration')",
+        [id],
+    )
+    .unwrap();
+    drop(db);
     cmd(h)
         .args(["search", id, "--timeframe", "1d", "--json"])
         .assert()
@@ -541,6 +550,21 @@ fn recent_compression_is_not_recent_activity() {
         .stdout(
             predicate::str::contains("\"count\":0").or(predicate::str::contains("\"count\": 0")),
         );
+    for scope in [&[][..], &["--scope", "similar"]] {
+        for recent in [false, true] {
+            let mut c = cmd(h);
+            c.args(["search", "quokka ledger migration", "--json"])
+                .args(scope);
+            if recent {
+                c.args(["--timeframe", "1d"]);
+            }
+            let result = c.assert().success();
+            assert_eq!(
+                String::from_utf8_lossy(&result.get_output().stdout).contains(id),
+                !recent
+            );
+        }
+    }
     // The project name is a title-field match, independent of the message text.
     cmd(h)
         .args(["search", "proj", "--timeframe", "1d", "--json"])

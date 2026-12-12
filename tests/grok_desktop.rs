@@ -186,6 +186,11 @@ fn reads_native_prompts_from_live_wal_through_cli() {
     )
     .unwrap();
     command(home, &grok)
+        .arg("-v")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("prompt data incomplete"));
+    command(home, &grok)
         .args(["export", ID])
         .assert()
         .code(1)

@@ -59,7 +59,15 @@ fn closed_wal_snapshot(path: &Path) -> Option<(rusqlite::Connection, tempfile::T
     if !header.starts_with(b"SQLite format 3\0") || header[18..] != [2, 2] {
         return None;
     }
-    let dir = tempfile::tempdir().ok()?;
+    // fs::copy preserves source permissions. Restrict the directory before
+    // creating the snapshot or allowing SQLite to create any sidecars.
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir().ok()?;
     let copy = dir.path().join("snapshot.sqlite");
     fs::copy(path, &copy).ok()?;
     if quiet()? != before {
@@ -178,7 +186,7 @@ pub(crate) fn native_sessions() -> Vec<Session> {
                 session.messages = count;
                 session.first_prompt = first;
             } else {
-                eprintln!("Warning: could not read Grok Build session {}. Check access to session.sqlite and its SQLite sidecars.", session.id);
+                eprintln!("Warning: could not read Grok Build session {}. The database may be inaccessible or its prompt data incomplete.", session.id);
             }
             Some(session)
         })
@@ -482,6 +490,14 @@ mod tests {
         drop(conn);
         std::thread::sleep(std::time::Duration::from_millis(2100));
         let (copy, _dir) = closed_wal_snapshot(&db).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                _dir.path().metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
         assert_eq!(
             copy.query_row("SELECT n FROM fixture", [], |r| r.get::<_, i32>(0))
                 .unwrap(),

@@ -1612,7 +1612,7 @@ pub fn normalize_source_filter(source: Option<&str>) -> Option<String> {
 pub fn load_sessions(source: Option<&str>) -> Vec<Session> {
     let src = normalize_source_filter(source);
     let sources: Vec<&str> = match src.as_deref() {
-        Some("cursor") => vec!["cursor", "cursor-ide"],
+        Some("cursor" | "cursor-ide") => vec!["cursor", "cursor-ide"],
         Some(s) => vec![s],
         None => <Source as clap::ValueEnum>::value_variants()
             .iter()
@@ -1671,28 +1671,27 @@ fn load_selected_sources(source: Option<&str>) -> Vec<Session> {
     let load_agent = load_all || src.as_deref() == Some("cursor");
     let load_ide = load_all || src.as_deref() == Some("cursor-ide");
     if load_agent || load_ide {
-        let mut agents = if load_agent {
-            load_cursor_sessions()
+        let agents = load_cursor_sessions();
+        let ide = crate::cursor_ide::load_cursor_ide_sessions();
+        if load_agent && load_ide {
+            all.extend(merge_cursor_sessions(agents, ide));
         } else {
-            Vec::new()
-        };
-        if load_ide {
-            all.extend(merge_cursor_sessions(
-                agents,
-                crate::cursor_ide::load_cursor_ide_sessions(),
-            ));
-        } else if !agents.is_empty() {
-            // The IDE may be the only place that identifies a child. A
-            // CLI-only listing still needs this flag, but not the IDE rows.
-            let children: HashSet<_> = crate::cursor_ide::load_cursor_ide_sessions()
+            // Either representation can be the only one marking a child.
+            // Preserve source-specific rows and only borrow the child flags.
+            let (mut selected, other) = if load_agent {
+                (agents, ide)
+            } else {
+                (ide, agents)
+            };
+            let children: HashSet<_> = other
                 .into_iter()
                 .filter(|s| s.is_sidechain)
                 .map(|s| s.id.to_ascii_lowercase())
                 .collect();
-            for agent in &mut agents {
-                agent.is_sidechain |= children.contains(&agent.id.to_ascii_lowercase());
+            for row in &mut selected {
+                row.is_sidechain |= children.contains(&row.id.to_ascii_lowercase());
             }
-            all.extend(agents);
+            all.extend(selected);
         }
     }
     if load_all || src.as_deref() == Some("codex") {
