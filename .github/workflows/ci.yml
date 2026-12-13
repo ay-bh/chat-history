@@ -17,6 +17,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
 
+  # Most tests assume Unix. This keeps the program compiling on Windows and
+  # runs the one test written to work there: list, search and view a session.
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: cargo test --locked --test smoke
+
   clippy:
     runs-on: ubuntu-latest
     steps:
