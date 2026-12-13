@@ -135,10 +135,10 @@ pub struct Session {
 }
 
 impl Session {
-    // Keep the filesystem mtime in the stored session for compatibility
-    // with existing indexes. Compression itself was not user activity.
+    // Codex normally preserves rollout mtime when compressing a session.
+    // Use it for resumed sessions just as we do for plain JSONL.
     pub(crate) fn activity_time(&self) -> &str {
-        if self.modified.is_empty() || (self.source == "codex" && self.file.ends_with(".zst")) {
+        if self.modified.is_empty() {
             &self.created
         } else {
             &self.modified
@@ -2899,12 +2899,7 @@ pub fn filter_sessions(
                 let in_range = |d: NaiveDate| {
                     from_date.is_none_or(|fd| d >= fd) && to_date.is_none_or(|td| d <= td)
                 };
-                // A compressed Codex rollout is finished: its file time is
-                // when Codex compressed it, not activity.
-                let last = (!s.file.ends_with(".zst"))
-                    .then(|| day(&iso_date(&s.modified)))
-                    .flatten()
-                    .filter(|l| *l > start);
+                let last = day(&iso_date(s.activity_time())).filter(|l| *l > start);
                 if !in_range(start) && !last.is_some_and(in_range) {
                     return false;
                 }

@@ -310,7 +310,7 @@ fn a_conversation_resumed_on_a_later_day_lists_on_the_day_it_started_and_the_day
 }
 
 #[test]
-fn a_compressed_rollout_counts_only_on_the_day_it_started() {
+fn compressed_rollouts_count_on_the_start_and_last_active_days() {
     let home = TempDir::new().unwrap();
     let h = home.path();
     let id = "01a00000-0000-7000-8000-000000000009";
@@ -320,41 +320,36 @@ fn a_compressed_rollout_counts_only_on_the_day_it_started() {
         &rollout(
             id,
             "2026-09-01T10:00:00.000Z",
-            &[("2026-09-01T10:00:05.000Z", "the september narwhal", "Done.")],
+            &[
+                ("2026-09-01T10:00:05.000Z", "the september narwhal", "Done."),
+                ("2026-10-30T09:00:00.000Z", "continue", "Updated."),
+            ],
         ),
     );
-    // Compressed weeks later: the file time says nothing about activity.
-    let compressed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_793_350_800); // 2026-10-30
+    // Codex normally preserves the rollout's last write through compression.
+    let last = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_793_350_800);
     fs::File::options()
         .write(true)
         .open(&file)
         .unwrap()
-        .set_modified(compressed)
+        .set_modified(last)
         .unwrap();
-    cmd(h)
-        .args([
-            "--source",
-            "codex",
-            "--from",
-            "2026-10-30",
-            "--to",
-            "2026-10-30",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("narwhal").not());
-    cmd(h)
-        .args([
-            "--source",
-            "codex",
-            "--from",
-            "2026-09-01",
-            "--to",
-            "2026-09-01",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("narwhal"));
+    for (day, listed) in [
+        ("2026-09-01", true),
+        ("2026-10-01", false),
+        ("2026-10-30", true),
+    ] {
+        let result = cmd(h)
+            .env("TZ", "UTC")
+            .args(["--source", "codex", "--from", day, "--to", day])
+            .assert()
+            .success();
+        assert_eq!(
+            String::from_utf8_lossy(&result.get_output().stdout).contains("narwhal"),
+            listed,
+            "{day}"
+        );
+    }
 }
 
 #[test]
@@ -526,7 +521,7 @@ fn view_and_export_show_long_tool_output_whole() {
 }
 
 #[test]
-fn recent_compression_is_not_recent_activity() {
+fn compressed_activity_drives_last_and_title_search_but_does_not_redate_messages() {
     let tmp = TempDir::new().unwrap();
     let h = tmp.path();
     let id = "01a00000-0000-7000-8000-000000000009";
@@ -545,34 +540,32 @@ fn recent_compression_is_not_recent_activity() {
     )
     .unwrap();
     drop(db);
-    cmd(h)
-        .args(["search", id, "--timeframe", "1d", "--json"])
-        .assert()
-        .success()
-        .stdout(
-            predicate::str::contains("\"count\":0").or(predicate::str::contains("\"count\": 0")),
-        );
-    for scope in [&[][..], &["--scope", "similar"]] {
-        for recent in [false, true] {
-            let mut c = cmd(h);
-            c.args(["search", "quokka ledger migration", "--json"])
-                .args(scope);
-            if recent {
-                c.args(["--timeframe", "1d"]);
-            }
-            let result = c.assert().success();
-            assert_eq!(
-                String::from_utf8_lossy(&result.get_output().stdout).contains(id),
-                !recent
-            );
+    for (query, scope, present) in [
+        (id, "all", true),
+        ("quokka ledger migration", "all", true),
+        ("quokka ledger migration", "similar", true),
+        ("proj", "all", true),
+        ("narwhal", "all", false),
+        ("narwhal", "similar", false),
+    ] {
+        let result = cmd(h)
+            .args([
+                "search",
+                query,
+                "--scope",
+                scope,
+                "--timeframe",
+                "1d",
+                "--json",
+            ])
+            .assert()
+            .success();
+        let json: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(json["count"], usize::from(present), "{query}, {scope}");
+        if present {
+            assert_eq!(json["results"][0]["session_id"], id);
         }
     }
-    // The project name is a title-field match, independent of the message text.
-    cmd(h)
-        .args(["search", "proj", "--timeframe", "1d", "--json"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(id).not());
     let newer = "01a00000-0000-7000-8000-000000000010";
     let path = dir.join(format!("rollout-2021-01-01T01-00-00-{newer}.jsonl"));
     let at = "2021-01-01T01:00:00Z";
@@ -591,5 +584,5 @@ fn recent_compression_is_not_recent_activity() {
         .args(["view", "--last", "--plain"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("newer bluebird"));
+        .stdout(predicate::str::contains("old narwhal"));
 }

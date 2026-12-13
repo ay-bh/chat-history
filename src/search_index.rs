@@ -2202,8 +2202,8 @@ impl SearchBackend for Bm25Backend {
                 let Some(&key) = row.get_ref(1)?.as_str().ok().and_then(|key| rank.get(key)) else {
                     continue;
                 };
-                // Old title rows can carry compression time. Resolve them
-                // live so upgrading does not reparse every compressed rollout.
+                // Older indexes may date compressed titles by session start.
+                // Use live activity without reindexing the transcript.
                 let ordinal: i64 = row.get(4)?;
                 let timestamp = if ordinal == 0 {
                     let time = parse_any_timestamp(selected[keys[key]].activity_time())
