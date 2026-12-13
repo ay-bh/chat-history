@@ -1822,6 +1822,10 @@ fn load_selected_sources(source: Option<&str>) -> Vec<Session> {
             for row in &mut selected {
                 row.is_sidechain |= children.contains(&row.id.to_ascii_lowercase());
             }
+            // As in merge_cursor_sessions, an IDE header alone is not a readable chat.
+            if load_ide {
+                selected.retain(|row| row.messages > 0);
+            }
             all.extend(selected);
         }
     }
