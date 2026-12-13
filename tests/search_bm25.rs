@@ -944,6 +944,80 @@ fn empty_selection_prunes_only_deleted_sessions_in_an_existing_profile() {
 }
 
 #[test]
+fn empty_search_leaves_unbound_index_alone_and_warns_on_cleanup_failure() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join(".chat-history/cache");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(INDEX_FILENAME);
+    // Simulate a process stopping between creating the file and binding a profile.
+    fs::write(&path, "").unwrap();
+    let search = || {
+        command(&tmp)
+            .args(["search", "uniquecli", "--json"])
+            .assert()
+            .success()
+    };
+    search().stderr("");
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    cli_fixture(&tmp);
+    search();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER block_cleanup BEFORE DELETE ON sessions BEGIN
+         SELECT RAISE(ABORT, 'fixture failure'); END;",
+    )
+    .unwrap();
+    fs::remove_dir_all(tmp.path().join("projects")).unwrap();
+    let out = search().stderr(predicates::str::contains("could not refresh search cache"));
+    let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(json["count"], 0);
+    assert_eq!(indexed_sessions(&tmp), 1);
+    db.execute_batch("DROP TRIGGER block_cleanup").unwrap();
+    search().stderr("");
+    assert_eq!(indexed_sessions(&tmp), 0);
+}
+
+#[test]
+fn empty_search_prunes_the_secondary_profile_without_touching_the_primary() {
+    let tmp = TempDir::new().unwrap();
+    let second = tmp.path().join("alternate");
+    let run = |root: &std::path::Path| {
+        command(&tmp)
+            .env("CLAUDE_CONFIG_DIR", root)
+            .args(["search", "uniquecli"])
+            .assert()
+            .success();
+    };
+    cli_fixture(&tmp);
+    run(tmp.path());
+    fs::remove_dir_all(tmp.path().join("projects")).unwrap();
+    run(&second);
+    assert_eq!(indexed_sessions(&tmp), 1);
+
+    let other = second.join("projects/demo");
+    fs::create_dir_all(&other).unwrap();
+    write_messages(
+        &other.join("aaaaaaaa-2222-4333-8444-555555555555.jsonl"),
+        &["uniquecli"],
+    );
+    run(&second);
+    let cache = tmp.path().join(".chat-history/cache");
+    let path = fs::read_dir(cache)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("profile-"))
+        .unwrap()
+        .path()
+        .join(INDEX_FILENAME);
+    let db = rusqlite::Connection::open(path).unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM sessions"), 1);
+    fs::remove_dir_all(other).unwrap();
+    run(&second);
+    assert_eq!(count(&db, "SELECT count(*) FROM sessions"), 0);
+    assert_eq!(indexed_sessions(&tmp), 1);
+}
+
+#[test]
 fn explicit_rebuild_prunes_mass_deletions_even_with_no_matches() {
     for keep in [false, true] {
         let tmp = TempDir::new().unwrap();

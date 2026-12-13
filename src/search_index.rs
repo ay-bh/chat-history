@@ -164,15 +164,26 @@ pub fn prepare_cache() -> Option<PathBuf> {
     crate::cache_dir::prepare_profile(INDEX_FILENAME, &profile_dir(&profile_id()))
 }
 
+fn has_profile_table(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='index_profile')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn profile_matches(conn: &Connection, profile: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM index_profile WHERE id=1 AND profile=?1)",
+        [profile],
+        |r| r.get(0),
+    )?)
+}
+
 // All writers of this generation honor the same first-writer binding.
 // Keep the warm path read-only so searches can share a busy index.
 fn owns_index(conn: &Connection, profile: &str) -> Result<bool> {
-    let bound: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='index_profile')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !bound {
+    if !has_profile_table(conn)? {
         let tx = begin_immediate(conn)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS index_profile (id INTEGER PRIMARY KEY, profile TEXT NOT NULL)")?;
         tx.execute(
@@ -181,11 +192,7 @@ fn owns_index(conn: &Connection, profile: &str) -> Result<bool> {
         )?;
         tx.commit()?;
     }
-    Ok(conn.query_row(
-        "SELECT profile = ?1 FROM index_profile WHERE id=1",
-        [profile],
-        |r| r.get(0),
-    )?)
+    profile_matches(conn, profile)
 }
 
 fn session_key(session: &Session) -> String {
@@ -462,12 +469,7 @@ fn refresh_empty_selection(
     // an existing one bound to this exact set of provider roots.
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    let owned: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM index_profile WHERE id=1 AND profile=?1)",
-        [profile],
-        |r| r.get(0),
-    )?;
-    if !owned {
+    if !has_profile_table(&conn)? || !profile_matches(&conn, profile)? {
         return Ok(());
     }
     conn.pragma_update(None, "foreign_keys", true)?;
@@ -479,6 +481,7 @@ fn refresh_empty_selection(
         let live = corpus.iter().map(session_key).collect();
         backend.prune_missing(&live, &read_existing(&backend.conn)?, false)?;
     }
+    backend.finish_disk_search(dir);
     Ok(())
 }
 
@@ -520,7 +523,7 @@ pub fn search_corpus(
     };
     if empty {
         // Filters can exclude every session even when the full corpus is large.
-        // Do not build a new index or parse unrelated chats on an empty search.
+        // Only an explicit rebuild should reparse that corpus here.
         if let Err(error) = refresh_empty_selection(dir, &profile, corpus, rebuild, &mut progress) {
             progress.warn(&format!(
                 "Warning: could not refresh search cache ({error})."
@@ -598,13 +601,7 @@ pub fn search_corpus(
         match backend.search(request) {
             Ok(results) => match indexed_session_keys_match(&backend.conn, corpus) {
                 Ok(true) => {
-                    // Decided with the connection, started without it: the
-                    // VACUUM must not hold up this process's own close.
-                    let compact = backend.compaction_wanted(dir);
-                    drop(backend);
-                    if compact {
-                        start_compaction(dir);
-                    }
+                    backend.finish_disk_search(dir);
                     return Ok(results);
                 }
                 Ok(false) if attempt + 1 < CACHE_MISMATCH_ATTEMPTS => {}
@@ -1368,6 +1365,16 @@ fn compaction_due(free: u64, total: u64, last: Option<SystemTime>, now: SystemTi
 }
 
 impl Bm25Backend {
+    // Close the search connection before starting VACUUM so the checkpoint
+    // on close cannot get stuck waiting for our own maintenance process.
+    fn finish_disk_search(self, dir: &Path) {
+        let compact = self.compaction_wanted(dir);
+        drop(self);
+        if compact {
+            start_compaction(dir);
+        }
+    }
+
     /// Whether the free list is worth a VACUUM now (see `compaction_due`).
     fn compaction_wanted(&self, dir: &Path) -> bool {
         let pragma = |name: &str| -> rusqlite::Result<u64> {

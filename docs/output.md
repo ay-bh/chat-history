@@ -35,6 +35,8 @@ By default, BM25 returns the strongest hit per conversation and up to two additi
 
 ## View
 
+Pass either a session ID or `--last` to `ch view`. Passing both exits with code 2. Use `--tail N` to read the last N messages in a specific session.
+
 `view --json` returns `session_id`, `source`, `project`, `message_count` and `messages`. The count covers the full transcript. The array contains only the selected messages. An unmatched `--grep` returns an empty array.
 
 Each message retains its original `ordinal`, `role` and `timestamp`. The `content` field holds the message text and `tools` lists tool calls. The `truncated` flag is true when `--max-chars` shortened the content. Use `--role user,assistant` to omit tool output.

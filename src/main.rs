@@ -303,9 +303,9 @@ fn resolve_session<'a>(
                 } else {
                     eprintln!(
                         "Note: session {} is stored in {} project folders; using DIR: {}",
-                        s.id,
+                        display::tty(&s.id),
                         copies.len(),
-                        display::abbreviate_home(&s.project)
+                        display::tty(&display::abbreviate_home(&s.project))
                     );
                 }
                 for c in copies {
