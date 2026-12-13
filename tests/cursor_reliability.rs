@@ -1143,3 +1143,42 @@ fn ide_listing_honors_child_flags_from_the_agent_store() {
             .stdout(predicate::str::contains(ID));
     }
 }
+
+#[test]
+fn a_later_header_read_error_keeps_known_agent_children_hidden() {
+    let tmp = TempDir::new().unwrap();
+    transcript(&tmp, true);
+    ide_db_with_bubble(&tmp, true);
+    let db = rusqlite::Connection::open(tmp.path().join("cursor-user/globalStorage/state.vscdb"))
+        .unwrap();
+    // Only the first IDE header identifies the Agent transcript as a child.
+    // SQLite raises a step error when the view reaches the next header.
+    db.execute_batch(
+        "ALTER TABLE composerHeaders RENAME TO stored;
+         UPDATE stored SET isSubagent = 1;
+         CREATE VIEW composerHeaders AS
+           SELECT composerId, isSubagent, value FROM stored
+           UNION ALL SELECT 'broken', 0, json_extract('{bad', '$.name');",
+    )
+    .unwrap();
+    for source in [&[][..], &["--source", "cursor"]] {
+        command(&tmp)
+            .args(source)
+            .arg("-v")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID).not());
+        command(&tmp)
+            .args(source)
+            .args(["search", "uniquecache", "--json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID).not());
+        command(&tmp)
+            .args(source)
+            .args(["search", "uniquecache", "--json", "--sidechains"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID));
+    }
+}

@@ -1771,8 +1771,16 @@ fn load_selected_sources(source: Option<&str>) -> Vec<Session> {
     let load_agent = load_all || src.as_deref() == Some("cursor");
     let load_ide = load_all || src.as_deref() == Some("cursor-ide");
     if load_agent || load_ide {
-        let agents = load_cursor_sessions();
-        let ide = crate::cursor_ide::load_cursor_ide_sessions();
+        let mut agents = load_cursor_sessions();
+        let (ide, unlisted_children) =
+            crate::cursor_ide::load_cursor_ide_sessions_and_unlisted_children();
+        // An IDE read that failed partway lists nothing, but the subagents
+        // it had reached still mark their Agent transcripts as children.
+        for row in &mut agents {
+            row.is_sidechain |= unlisted_children
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&row.id));
+        }
         if load_agent && load_ide {
             all.extend(merge_cursor_sessions(agents, ide));
         } else {
