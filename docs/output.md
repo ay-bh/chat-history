@@ -43,6 +43,8 @@ Each message retains its original `ordinal`, `role` and `timestamp`. The `conten
 
 ### Claude Code
 
+When a resumed session has copies in several project folders, an ID lookup prefers the copy in the current workspace, then the most recent copy. The CLI prints the chosen path and alternatives on stderr. If the copies have different replies, a search hit's message number can refer to different text in the selected copy.
+
 Titles come from `ai-title` or `custom-title` records when available. Pass `--sidechains` to include transcripts under `<session>/subagents/`.
 
 ### Codex

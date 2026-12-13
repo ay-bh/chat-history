@@ -100,14 +100,18 @@ fn child_ids(root: &Path) -> Option<HashSet<String>> {
     if !path.try_exists().ok()? {
         return Some(HashSet::new());
     }
-    catalog::read(SOURCE, "children-v2", &path, true, || {
+    catalog::read(SOURCE, "children-v3", &path, true, || {
         let (conn, _snapshot) = open_desktop(&path)?;
         let mut stmt = conn.prepare("SELECT value FROM ItemTable WHERE key >= 'agentHostDaemon:subagentChild:' AND key < 'agentHostDaemon:subagentChild;'").ok()?;
         let mut rows = stmt.query([]).ok()?;
         let mut ids = HashSet::new();
         while let Some(row) = rows.next().ok()? {
             let value = row.get_ref(0).ok()?.as_bytes().ok()?;
-            ids.insert(serde_json::from_slice::<String>(value).ok()?);
+            ids.insert(
+                serde_json::from_slice::<String>(value)
+                    .ok()?
+                    .to_ascii_lowercase(),
+            );
         }
         Some(ids)
     })
@@ -178,7 +182,7 @@ pub(crate) fn native_sessions(mirrors_of: Option<&[Session]>) -> Vec<Session> {
                 // Unclassified chats must also require explicit --sidechains.
                 is_sidechain: children
                     .as_ref()
-                    .is_none_or(|ids| ids.contains(&meta.session_id)),
+                    .is_none_or(|ids| ids.contains(&meta.session_id.to_ascii_lowercase())),
                 id: meta.session_id,
                 summary: meta.title.unwrap_or_default(),
                 project: meta

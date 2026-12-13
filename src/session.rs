@@ -3029,14 +3029,14 @@ fn matching_sessions<'a>(sessions: &'a [Session], sid: &str) -> Vec<&'a Session>
         .collect()
 }
 
-/// Same conversation stored under more than one Cursor project folder.
+/// Copies of one conversation stored in different Claude or Cursor project folders.
 pub fn session_copies<'a>(sessions: &'a [Session], session: &Session) -> Vec<&'a Session> {
-    if session.source != "cursor" {
+    if !matches!(session.source.as_str(), "cursor" | "claude") {
         return Vec::new();
     }
     sessions
         .iter()
-        .filter(|s| s.source == "cursor" && s.id.eq_ignore_ascii_case(&session.id))
+        .filter(|s| s.source == session.source && s.id.eq_ignore_ascii_case(&session.id))
         .collect()
 }
 

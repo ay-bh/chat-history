@@ -164,7 +164,7 @@ enum Commands {
         /// Session ID or unique prefix
         session_id: Option<String>,
         /// View the most recent session
-        #[arg(long)]
+        #[arg(long, conflicts_with = "session_id")]
         last: bool,
         /// Show tool call names inline
         #[arg(long)]
@@ -291,20 +291,31 @@ fn resolve_session<'a>(
         SessionLookup::Found(s) => {
             let copies = session_copies(sessions, s);
             if copies.len() > 1 {
-                eprintln!(
-                    "Note: session {} is stored in {} project folders; using DIR: {}",
-                    s.id,
-                    copies.len(),
-                    display::abbreviate_home(&s.project)
-                );
+                // Resumed Claude copies can all report the same original workspace.
+                // Identify the chosen transcript by its actual storage path.
+                if s.source == "claude" {
+                    eprintln!(
+                        "Warning: Claude session {} is stored in {} project folders. Messages may differ between copies. Using {}",
+                        display::tty(&s.id),
+                        copies.len(),
+                        display::tty(&display::abbreviate_home(&s.file))
+                    );
+                } else {
+                    eprintln!(
+                        "Note: session {} is stored in {} project folders; using DIR: {}",
+                        s.id,
+                        copies.len(),
+                        display::abbreviate_home(&s.project)
+                    );
+                }
                 for c in copies {
                     if c.file == s.file {
                         continue;
                     }
                     eprintln!(
                         "  also: {}  {}",
-                        display::abbreviate_home(&c.project),
-                        display::abbreviate_home(&c.file)
+                        display::tty(&display::abbreviate_home(&c.project)),
+                        display::tty(&display::abbreviate_home(&c.file))
                     );
                 }
             }

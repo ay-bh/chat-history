@@ -149,6 +149,21 @@ fn inspect_missing_session() {
 }
 
 #[test]
+fn view_rejects_an_id_with_last() {
+    for args in [
+        ["view", "deadbeef", "--last"],
+        ["view", "--last", "deadbeef"],
+    ] {
+        let (mut cmd, _tmp) = isolated_cmd();
+        cmd.args(args)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("--last"));
+    }
+}
+
+#[test]
 fn a_claude_session_copied_by_resume_still_resolves_by_id() {
     let (mut cmd, tmp) = isolated_cmd();
     let id = "abcd0000-1111-2222-3333-666666666666";
@@ -197,7 +212,8 @@ fn a_claude_session_copied_by_resume_resolves_to_the_current_workspace_copy() {
         let dir = tmp.path().join("projects").join(slug(&workspace));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join(format!("{id}.jsonl"));
-        fs::write(&file, &record).unwrap();
+        let turn = record.replace("copied session", &format!("reply in {name}"));
+        fs::write(&file, turn).unwrap();
         // `b`'s copy is the newer one.
         let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
         fs::File::options()
@@ -209,6 +225,27 @@ fn a_claude_session_copied_by_resume_resolves_to_the_current_workspace_copy() {
         copies.push((workspace, file));
     }
     for (workspace, file) in &copies {
+        let view = common::command("chat-history")
+            .args(["view", &id[..8], "--around", "0", "--json"])
+            .current_dir(workspace)
+            .env("CLAUDE_CONFIG_DIR", tmp.path())
+            .env("HOME", tmp.path())
+            .assert()
+            .success();
+        let json: serde_json::Value = serde_json::from_slice(&view.get_output().stdout).unwrap();
+        let name = workspace.file_name().unwrap().to_str().unwrap();
+        assert_eq!(json["messages"][0]["content"], format!("reply in {name}"));
+        let warning = String::from_utf8_lossy(&view.get_output().stderr);
+        assert!(
+            warning.contains("stored in 2") && warning.contains("may differ"),
+            "{warning}"
+        );
+        let chosen = warning
+            .lines()
+            .find(|line| line.contains("Using "))
+            .unwrap();
+        assert!(chosen.contains(&slug(workspace)), "{warning}");
+
         let out = common::command("chat-history")
             .args(["find", id])
             .current_dir(workspace)
