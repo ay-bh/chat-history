@@ -306,9 +306,10 @@ readable IDE rows, which requires a separate cached Agent membership discovery.
   retrieval so no write lock is held across ranking.
 - If another profile replaces the cached corpus between synchronization and
   retrieval, the search is retried, then falls back to an in-memory index.
-- Lock contention or an unreadable or corrupt cache also falls back to an
-  in-memory rebuild with a warning on stderr. If a cache write cannot be saved,
-  results still come from the ephemeral index.
+- If a lock or a full disk prevents an update, search can use a readable,
+  nonempty index. A warning on stderr says recent changes may be missing.
+  If that index cannot answer the query or the user requested a rebuild,
+  search falls back to an in-memory index.
 - A database that reports corruption while opening, synchronizing or matching is
   reset in place once per invocation and refilled, unless `quick_check` and the
   FTS `integrity-check` show another process already repaired it. The file is
