@@ -1084,6 +1084,32 @@ fn resume_explains_a_resolved_cursor_agent_that_fails_to_launch() {
 }
 
 #[test]
+fn child_status_applies_to_agent_copies_in_other_workspaces() {
+    let tmp = TempDir::new().unwrap();
+    let copy = transcript(&tmp, true);
+    let children = tmp
+        .path()
+        .join(".cursor/projects/other/agent-transcripts/parent/subagents");
+    fs::create_dir_all(&children).unwrap();
+    fs::copy(copy, children.join(format!("{ID}.jsonl"))).unwrap();
+
+    for source in [&[][..], &["--source", "cursor"]] {
+        command(&tmp)
+            .args(source)
+            .arg("-v")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID).not());
+        command(&tmp)
+            .args(source)
+            .args(["-v", "--sidechains"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(ID));
+    }
+}
+
+#[test]
 fn ide_child_classification_survives_merging_into_a_transcript() {
     let tmp = TempDir::new().unwrap();
     transcript(&tmp, true);

@@ -181,7 +181,9 @@ Human-readable results include an 8-char UUID prefix, longer when another sessio
 
 The desktop reader covers chats created in the Grok Build Agents Window with `host-native` provenance. Search, view and export read the per-session SQLite database, including committed WAL records. Session dates come from the desktop metadata. Messages take the time of their turn from the minute-level `<timestamp>` the desktop adds to its prompt; turns without one are excluded from message-time searches. The reader preserves wrapped queries and plain human turns in the same chat, including markup typed by the user. It filters recognized desktop context such as rules, MCP tool lists, notifications and compaction summaries. `resume` prints the workspace and title for opening the chat in the Agents Window.
 
-When Grok Build also writes a Cursor transcript with the same ID, listings and search show one chat under `grok-desktop`. If the native database is empty or unreadable, the Cursor transcript remains available.
+When Grok Build also writes a Cursor transcript with the same ID, listings and search show one chat under `grok-desktop`. If the native database is empty or unreadable, the Cursor transcript remains available under its Cursor source.
+
+The CLI checks Cursor for subagent flags even with `--source grok-desktop`. A flag in a Cursor transcript or IDE header hides the matching Grok chat unless you pass `--sidechains`. If the Cursor database is unreadable, the CLI can miss flags recorded only there.
 
 If the desktop subagent registry exists but cannot be read, the CLI warns and hides all Grok desktop chats until it can identify the subagents again. Use `--sidechains` to include them explicitly.
 

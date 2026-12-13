@@ -81,6 +81,131 @@ fn cursor_mirror(home: &Path, id: &str, text: &str) {
     fs::write(dir.join(format!("{id}.jsonl")), format!("{entry}\n")).unwrap();
 }
 
+fn assert_grok_child_lookup(home: &Path, grok: &Path) {
+    for action in ["view", "find", "inspect", "export"] {
+        command(home, grok)
+            .args([action, CHILD])
+            .assert()
+            .code(1)
+            .stdout("");
+        command(home, grok)
+            .args([action, CHILD, "--sidechains"])
+            .assert()
+            .success();
+    }
+    assert!(search_ids(home, grok, CHILD, &[]).is_empty());
+}
+
+#[test]
+fn grok_only_listing_and_last_respect_a_cursor_subagent_transcript() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    let db = session(&grok, CHILD, "host-native");
+    prompt(&db, 0, json!({"role":"user","content":"childcanary"}));
+    let children = home
+        .join(".cursor/projects/work/agent-transcripts")
+        .join(ID)
+        .join("subagents");
+    fs::create_dir_all(&children).unwrap();
+    fs::write(
+        children.join(format!("{CHILD}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"role":"user","message":{"content":"childcanary"}})
+        ),
+    )
+    .unwrap();
+    // Unrelated Cursor results must stay out of the desktop-only listing.
+    cursor_mirror(home, ID, "unrelated");
+    assert_grok_child_lookup(home, &grok);
+    command(home, &grok)
+        .args(["--source", "grok-desktop", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No sessions found"));
+    for action in ["view", "inspect"] {
+        command(home, &grok)
+            .args([action, "--last", "--source", "grok-desktop"])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("childcanary").not());
+    }
+    command(home, &grok)
+        .args([
+            "view",
+            "--last",
+            "--plain",
+            "--source",
+            "grok-desktop",
+            "--sidechains",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("childcanary"));
+}
+
+#[test]
+fn cursor_header_marks_a_grok_child_even_when_the_ide_has_no_messages() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    let db = session(&grok, CHILD, "host-native");
+    prompt(&db, 0, json!({"role":"user","content":"headerchildcanary"}));
+    // Start with a warm search index where the chat is visible.
+    assert_eq!(search_ids(home, &grok, "headerchildcanary", &[]), [CHILD]);
+    let path = home.join("cursor-user/globalStorage/state.vscdb");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let ide = Connection::open(path).unwrap();
+    ide.execute_batch(
+        "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, isSubagent INTEGER, value TEXT);
+         CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);",
+    ).unwrap();
+    ide.execute(
+        "INSERT INTO composerHeaders VALUES (?1, 1, '{}')",
+        [CHILD.to_uppercase()],
+    )
+    .unwrap();
+    assert!(search_ids(home, &grok, "headerchildcanary", &[]).is_empty());
+    assert_grok_child_lookup(home, &grok);
+    command(home, &grok)
+        .args(["view", "--last"])
+        .assert()
+        .code(1)
+        .stdout("");
+    command(home, &grok)
+        .args(["--source", "grok-desktop", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(CHILD).not());
+    let visible = json_output(
+        home,
+        &grok,
+        &["search", "headerchildcanary", "--sidechains", "--json"],
+    );
+    assert_eq!(visible["count"], 1);
+    assert_eq!(visible["results"][0]["source"], "grok-desktop");
+
+    // A later malformed header invalidates the listing, but the first row
+    // still identifies the native child. Only the parent may be selected.
+    ide.execute_batch(
+        "ALTER TABLE composerHeaders RENAME TO stored;
+         CREATE VIEW composerHeaders AS
+           SELECT composerId, isSubagent, value FROM stored
+           UNION ALL SELECT 'broken', 0, json_extract('{bad', '$.name');",
+    )
+    .unwrap();
+    let parent = session(&grok, ID, "host-native");
+    prompt(&parent, 0, json!({"role":"user","content":"parentcanary"}));
+    command(home, &grok)
+        .args(["--source", "grok-desktop", "-v"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("reading Cursor history database"))
+        .stdout(predicate::str::contains(ID).and(predicate::str::contains(CHILD).not()));
+    assert!(search_ids(home, &grok, "headerchildcanary", &[]).is_empty());
+}
+
 #[test]
 fn native_chat_replaces_its_cursor_mirror_in_discovery_and_search() {
     let tmp = TempDir::new().unwrap();
@@ -199,6 +324,16 @@ fn unreadable_native_chat_keeps_the_cursor_transcript_available() {
     let view = json_output(home, &grok, &["view", ID, "--json"]);
     assert_eq!(view["source"], "cursor");
     assert_eq!(view["messages"][0]["content"], "mirrorcanary");
+    command(home, &grok)
+        .args(["--source", "grok-desktop", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No sessions found"));
+    command(home, &grok)
+        .args(["--source", "cursor", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID));
 }
 
 #[test]
