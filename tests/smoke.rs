@@ -1,4 +1,4 @@
-//! One pass through listing, search and view on a made-up Claude session.
+//! One pass through listing, search, view and find on a made-up Claude session.
 //! It uses nothing Unix-specific, so CI also runs it on Windows, where the
 //! rest of the suite does not compile yet.
 
@@ -58,10 +58,23 @@ fn lists_searches_and_views_a_session() {
     assert!(listing.contains(ID), "listing: {listing}");
     assert!(listing.contains("kumquat"), "listing: {listing}");
 
-    // The first search builds the index; the second reads it back from disk.
-    for _ in 0..2 {
-        let found = stdout(cmd(&home).args(["search", "kumquat", "--json"]));
-        let found: serde_json::Value = serde_json::from_str(&found).unwrap();
+    // The first search builds the index on disk; the second finds the
+    // session already in it. The trace says which happened.
+    for already_indexed in [0, 1] {
+        let out = cmd(&home)
+            .args(["search", "kumquat", "--json"])
+            .env("CHAT_HISTORY_TRACE", "1")
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let trace = String::from_utf8(out.stderr).unwrap();
+        assert!(trace.contains("chat-history cache=disk"), "trace: {trace}");
+        assert!(
+            trace.contains(&format!(" corpus=1 existing={already_indexed} ")),
+            "trace: {trace}"
+        );
+        let found: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         let hits = found["results"].as_array().unwrap();
         assert_eq!(hits.len(), 1, "{found}");
         assert_eq!(hits[0]["session_id"], ID);
