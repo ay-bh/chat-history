@@ -1735,7 +1735,7 @@ pub fn normalize_source_filter(source: Option<&str>) -> Option<String> {
 pub fn load_sessions(source: Option<&str>) -> Vec<Session> {
     let src = normalize_source_filter(source);
     let sources: Vec<&str> = match src.as_deref() {
-        Some("cursor" | "cursor-ide") => vec!["cursor", "cursor-ide"],
+        Some("cursor" | "cursor-ide") => vec!["cursor", "cursor-ide", "grok-desktop"],
         Some(s) => vec![s],
         None => <Source as clap::ValueEnum>::value_variants()
             .iter()
@@ -1833,10 +1833,46 @@ fn load_selected_sources(source: Option<&str>) -> Vec<Session> {
     if load_all || src.as_deref() == Some("codex") {
         all.extend(load_codex_sessions());
     }
-    if load_all || src.as_deref() == Some("grok-desktop") {
-        all.extend(crate::agent_host::native_sessions());
+    let load_desktop = load_all || src.as_deref() == Some("grok-desktop");
+    if load_desktop || load_agent || load_ide {
+        let mut desktop = crate::agent_host::native_sessions((!load_desktop).then_some(&all));
+        if !desktop.is_empty() && (load_agent || load_ide) {
+            reconcile_grok_mirrors(&mut all, &mut desktop);
+        }
+        if load_desktop {
+            all.extend(desktop);
+        }
     }
     all
+}
+
+/// Grok Build also writes Cursor transcripts with the same session ID.
+/// Reconcile before filtering children or indexing, including Cursor-only
+/// listings so a hidden desktop child cannot reappear through its mirror.
+fn reconcile_grok_mirrors(sessions: &mut Vec<Session>, desktop: &mut Vec<Session>) {
+    let mut native: HashMap<_, _> = desktop
+        .iter_mut()
+        .map(|s| (s.id.to_ascii_lowercase(), s))
+        .collect();
+    let mut fallback = HashSet::new();
+    sessions.retain_mut(|row| {
+        if !row.is_cursor() {
+            return true;
+        }
+        let Some(chat) = native.get_mut(&row.id.to_ascii_lowercase()) else {
+            return true;
+        };
+        chat.is_sidechain |= row.is_sidechain;
+        // Native prompts include tool output and turn times. If the database
+        // is empty or unreadable, keep the transcript we can still open.
+        if chat.messages == 0 && !row.is_cursor_store_only() {
+            row.is_sidechain |= chat.is_sidechain;
+            fallback.insert(chat.id.clone());
+            return true;
+        }
+        false
+    });
+    desktop.retain(|chat| !fallback.contains(&chat.id));
 }
 
 /// Overlay IDE sidebar titles/paths onto every Agent copy of that id.

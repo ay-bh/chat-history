@@ -112,21 +112,38 @@ fn child_ids(root: &Path) -> Option<HashSet<String>> {
     })
 }
 
-pub(crate) fn native_sessions() -> Vec<Session> {
+pub(crate) fn native_sessions(mirrors_of: Option<&[Session]>) -> Vec<Session> {
     let Some(root) = grok_home().map(|p| p.join("agent-host-daemon")) else {
         return vec![];
     };
     let Ok(dirs) = fs::read_dir(root.join("sessions")) else {
         return vec![];
     };
+    // A Cursor-only listing needs to check for mirrors, but should not
+    // open unrelated desktop databases or warn about their contents.
+    let ids = mirrors_of.map(|rows| {
+        rows.iter()
+            .map(|row| row.id.to_ascii_lowercase())
+            .collect::<HashSet<_>>()
+    });
+    let mut dirs = dirs
+        .flatten()
+        .filter(|dir| {
+            ids.as_ref().is_none_or(|ids| {
+                ids.contains(&dir.file_name().to_string_lossy().to_ascii_lowercase())
+            })
+        })
+        .peekable();
+    if dirs.peek().is_none() {
+        return vec![];
+    }
     let children = child_ids(&root);
     if children.is_none() {
         eprintln!(
             "Warning: could not read Grok Build subagent records. Desktop chats are hidden unless --sidechains is set. Check access to data.sqlite and its SQLite sidecars."
         );
     }
-    dirs.flatten()
-        .filter_map(|dir| {
+    dirs.filter_map(|dir| {
             let path = dir.path();
             let meta: Metadata =
                 serde_json::from_slice(&fs::read(path.join("meta.json")).ok()?).ok()?;

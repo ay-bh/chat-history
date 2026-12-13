@@ -72,6 +72,135 @@ fn json_output(home: &Path, grok: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.get_output().stdout).unwrap()
 }
 
+fn cursor_mirror(home: &Path, id: &str, text: &str) {
+    let dir = home
+        .join(".cursor/projects/work/agent-transcripts")
+        .join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let entry = json!({"role":"user","message":{"content":text}});
+    fs::write(dir.join(format!("{id}.jsonl")), format!("{entry}\n")).unwrap();
+}
+
+#[test]
+fn native_chat_replaces_its_cursor_mirror_in_discovery_and_search() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    cursor_mirror(home, ID, "check marigold");
+    // Warm the index before the desktop database appears.
+    assert_eq!(search_ids(home, &grok, "marigold", &[]), [ID]);
+
+    let conn = session(&grok, ID, "host-native");
+    prompt(&conn, 0, json!({"role":"user","content":"check marigold"}));
+    prompt(
+        &conn,
+        1,
+        json!({"role":"assistant","content":"nativecanary"}),
+    );
+    let view = json_output(home, &grok, &["view", ID, "--json"]);
+    assert_eq!(view["source"], "grok-desktop");
+    assert_eq!(view["messages"][1]["content"], "nativecanary");
+    command(home, &grok)
+        .args(["inspect", &ID[..8]])
+        .assert()
+        .success();
+    command(home, &grok)
+        .args(["find", ID])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("session.sqlite"));
+    command(home, &grok)
+        .args(["export", ID, "--source", "grok-desktop"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nativecanary"));
+    command(home, &grok)
+        .args(["resume", ID])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("Agents Window"));
+    command(home, &grok)
+        .arg("-v")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("agent-transcripts").not())
+        .stdout(predicate::str::contains("session.sqlite"));
+    command(home, &grok)
+        .args(["--source", "cursor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No sessions found"));
+    let hits = json_output(home, &grok, &["search", "marigold", "--json"]);
+    assert_eq!(hits["count"], 1);
+    assert_eq!(hits["results"][0]["source"], "grok-desktop");
+}
+
+#[test]
+fn ide_mirrors_are_matched_by_full_id_without_opening_unrelated_databases() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    let db = home.join("cursor-user/globalStorage/state.vscdb");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let ide = Connection::open(db).unwrap();
+    ide.execute_batch(
+        "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, createdAt INTEGER,
+            lastUpdatedAt INTEGER, isSubagent INTEGER, value TEXT);
+         CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);",
+    )
+    .unwrap();
+    let other = "ac000001-4567-4999-8888-000000000099";
+    for id in [&ID.to_uppercase(), other] {
+        ide.execute(
+            "INSERT INTO composerHeaders VALUES (?1, 1, 1, 0, '{}')",
+            [id],
+        )
+        .unwrap();
+        ide.execute(
+            "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+            params![
+                format!("bubbleId:{id}:b"),
+                json!({"type":1, "bubbleId":"b", "text":"idecanary"}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let conn = session(&grok, ID, "host-native");
+    prompt(&conn, 0, json!({"role":"user","content":"idecanary"}));
+    assert_eq!(
+        json_output(home, &grok, &["view", ID, "--json"])["source"],
+        "grok-desktop"
+    );
+    command(home, &grok)
+        .args(["inspect", &ID[..8]])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("ambiguous"));
+
+    let broken = session(&grok, CHILD, "host-native");
+    broken.execute("DROP TABLE cursorDiskKV", []).unwrap();
+    command(home, &grok)
+        .args(["--source", "cursor-ide", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(other))
+        .stdout(predicate::str::contains(ID.to_uppercase()).not())
+        .stderr(predicate::str::contains(CHILD).not());
+}
+
+#[test]
+fn unreadable_native_chat_keeps_the_cursor_transcript_available() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let grok = home.join("grok");
+    cursor_mirror(home, ID, "mirrorcanary");
+    let conn = session(&grok, ID, "host-native");
+    conn.execute("DROP TABLE cursorDiskKV", []).unwrap();
+    let view = json_output(home, &grok, &["view", ID, "--json"]);
+    assert_eq!(view["source"], "cursor");
+    assert_eq!(view["messages"][0]["content"], "mirrorcanary");
+}
+
 #[test]
 fn reads_native_prompts_from_live_wal_through_cli() {
     let tmp = TempDir::new().unwrap();
@@ -587,6 +716,7 @@ fn unreadable_child_registry_keeps_chats_out_of_default_results_until_recovery()
         let conn = session(&grok, id, "host-native");
         prompt(&conn, 0, json!({"role":"user","content":"registrycanary"}));
     }
+    cursor_mirror(home, CHILD, "registrycanary");
     let registry = grok.join("agent-host-daemon/data.sqlite");
     let conn = Connection::open(&registry).unwrap();
     conn.execute_batch(
