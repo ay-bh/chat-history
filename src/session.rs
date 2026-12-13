@@ -5,7 +5,7 @@ use crate::parser::{
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -993,7 +993,7 @@ pub fn load_claude_sessions() -> Vec<Session> {
         return Vec::new();
     }
     let mut sessions = Vec::new();
-    let mut indexed_ids = HashSet::new();
+    let mut indexed = BTreeMap::<String, Vec<Session>>::new();
     let mut metadata_only = Vec::new();
 
     let files = claude_files(&base);
@@ -1011,20 +1011,10 @@ pub fn load_claude_sessions() -> Vec<Session> {
             continue;
         };
         for entry in index.entries {
-            // A stale legacy index must not suppress a live JSONL elsewhere.
-            let readable_path = Path::new(&entry.full_path).is_file();
-            if readable_path {
-                indexed_ids.insert(entry.session_id.clone());
-            }
             let date = Some(iso_date(&entry.created))
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| mtime_date(Path::new(&entry.full_path)).unwrap_or_default());
-            let dest = if readable_path {
-                &mut sessions
-            } else {
-                &mut metadata_only
-            };
-            dest.push(Session {
+            let row = Session {
                 source: "claude".into(),
                 id: entry.session_id,
                 summary: entry.summary,
@@ -1038,7 +1028,12 @@ pub fn load_claude_sessions() -> Vec<Session> {
                 file: entry.full_path,
                 is_sidechain: entry.is_sidechain,
                 also_ide: false,
-            });
+            };
+            if Path::new(&row.file).is_file() {
+                indexed.entry(row.id.clone()).or_default().push(row);
+            } else {
+                metadata_only.push(row);
+            }
         }
     }
 
@@ -1051,7 +1046,7 @@ pub fn load_claude_sessions() -> Vec<Session> {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        if indexed_ids.contains(&sid) || sid.starts_with("agent-") {
+        if sid.starts_with("agent-") {
             continue;
         }
         let (cwd, branch, summary, first, started) =
@@ -1067,8 +1062,26 @@ pub fn load_claude_sessions() -> Vec<Session> {
                 ))
             })
             .unwrap_or_default();
+        // Use the index only to fill gaps in this transcript. Resumed
+        // copies can share an ID, and symlinks can give one file two paths.
+        let legacy = indexed
+            .get_mut(&sid)
+            .and_then(|rows| {
+                rows.extract_if(.., |row| {
+                    let file = Path::new(&row.file);
+                    file == path || same_file(file, &path)
+                })
+                // If duplicate entries disagree, keep the child hidden.
+                .max_by_key(|row| row.is_sidechain)
+            })
+            .unwrap_or_default();
+        let started =
+            started.or_else(|| (!iso_date(&legacy.created).is_empty()).then_some(legacy.created));
         let (created, modified, date) = claude_times(&path, started);
         let project = cwd.unwrap_or_else(|| {
+            if !legacy.project.is_empty() {
+                return legacy.project;
+            }
             path.parent()
                 .and_then(Path::file_name)
                 .unwrap_or_default()
@@ -1078,19 +1091,29 @@ pub fn load_claude_sessions() -> Vec<Session> {
         sessions.push(Session {
             source: "claude".into(),
             id: sid,
-            summary,
-            first_prompt: first,
+            summary: if summary.is_empty() {
+                legacy.summary
+            } else {
+                summary
+            },
+            first_prompt: if first.is_empty() {
+                legacy.first_prompt
+            } else {
+                first
+            },
             created,
             modified,
             date,
             messages: 0,
-            branch: branch.unwrap_or_default(),
+            branch: branch.unwrap_or(legacy.branch),
             project,
             file: path.to_string_lossy().to_string(),
-            is_sidechain: false,
+            is_sidechain: legacy.is_sidechain,
             also_ide: false,
         });
     }
+    // Some indexed transcripts live outside the normal project layout.
+    sessions.extend(indexed.into_values().flatten());
     // Retain legacy titles without transcripts when no live copy supersedes them.
     if !metadata_only.is_empty() {
         let live: HashSet<_> = sessions.iter().map(|s| s.id.as_str()).collect();

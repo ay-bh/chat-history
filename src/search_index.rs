@@ -25,20 +25,21 @@ use std::time::{Duration, Instant, SystemTime};
 pub type SearchError = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, SearchError>;
 // v3 is still writable by clients that ignore profile ownership. Never
-// adopt, seed from or reclaim their shared database.
+// adopt or seed from their shared database.
 pub const INDEX_FILENAME: &str = "search-v4.db";
 /// Earlier generations have another schema: v1 wrote full-text rows through
-/// an insert trigger, v2 had no tool-output column. An older binary sharing the
-/// directory would recreate its own schema, so they are not migrated in place:
-/// a new file is used and the old one emptied once idle.
-const PREVIOUS_INDEX_FILENAMES: [&str; 2] = ["search-v1.db", "search-v2.db"];
+/// an insert trigger, v2 had no tool-output column, v3 had no profile owner. An
+/// older binary sharing the directory would recreate its own schema, so they
+/// are not migrated in place: a new file is used and the old one emptied once
+/// idle.
+const PREVIOUS_INDEX_FILENAMES: [&str; 3] = ["search-v1.db", "search-v2.db", "search-v3.db"];
 const PREVIOUS_INDEX_GRACE: Duration = Duration::from_secs(7 * 86_400);
 /// An emptied database is a few pages; anything at or below this is done.
 const RECLAIMED_SIZE: u64 = 64 * 1024;
 const RECLAIM_TIMEOUT: Duration = Duration::from_millis(250);
 // Bump for parser, timestamp, chunking or tokenization changes that require
 // re-extracting unchanged sources without changing the relational schema.
-const EXTRACTION_VERSION: u32 = 4;
+const EXTRACTION_VERSION: u32 = 5;
 const MAX_ANALYZER_TOKENS: usize = 128;
 const MAX_PHRASE_TOKENS: usize = 32;
 const MAX_PASSAGE_CHARS: usize = 1600;
@@ -273,13 +274,15 @@ fn reset_database(conn: &Connection) -> Result<()> {
 /// Best-effort space reclaim of a previous index generation. Nothing proves a
 /// file is unopened, so it is never unlinked: it is emptied in place through
 /// SQLite, which an older binary still holding it handles as a fresh cache.
-/// Only a file idle for a week is touched, so an older binary in daily use is
-/// left alone; a concurrent writer makes the reset wait briefly, then give up
-/// until a later run.
+/// Only a regular file holding our tables and not written for a week is
+/// touched. An older binary that only read it in that time rebuilds it; a
+/// concurrent writer makes the reset wait briefly, then give up until a later
+/// run.
 fn reclaim_previous_generations(dir: &Path) {
     for stale in PREVIOUS_INDEX_FILENAMES {
         let path = dir.join(stale);
-        let Ok(meta) = fs::metadata(&path) else {
+        // Not followed: a symlink can lead to a file outside the cache.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
         let in_use = ["-wal", "-shm", "-journal"]
@@ -290,7 +293,7 @@ fn reclaim_previous_generations(dir: &Path) {
             .ok()
             .and_then(|m| m.elapsed().ok())
             .is_some_and(|age| age >= PREVIOUS_INDEX_GRACE);
-        if in_use || !idle || meta.len() <= RECLAIMED_SIZE {
+        if !meta.is_file() || in_use || !idle || meta.len() <= RECLAIMED_SIZE {
             continue;
         }
         let Ok(conn) = Connection::open(&path) else {
@@ -299,7 +302,16 @@ fn reclaim_previous_generations(dir: &Path) {
         if conn.busy_timeout(RECLAIM_TIMEOUT).is_err() {
             continue;
         }
-        let _ = reset_database(&conn);
+        // Every release that wrote these files created these four tables.
+        let is_index = conn.query_row(
+            "SELECT count(*) = 4 FROM sqlite_schema WHERE type = 'table'
+             AND name IN ('sessions', 'messages', 'passages', 'passages_fts')",
+            [],
+            |r| r.get(0),
+        );
+        if let Ok(true) = is_index {
+            let _ = reset_database(&conn);
+        }
     }
 }
 
@@ -599,9 +611,6 @@ struct Fingerprint {
     /// can continue from there.
     #[serde(default)]
     tail: Option<ClaudeTail>,
-    // Only Claude logs with prior history calls need the mixed-result migration.
-    #[serde(default)]
-    split_results: bool,
 }
 
 impl Fingerprint {
@@ -780,7 +789,6 @@ fn fingerprint(
     .ok()?;
     Some(Fingerprint {
         version: EXTRACTION_VERSION,
-        split_results: true,
         signature: Some(signature),
         cursor,
         tail: previous.and_then(|p| p.tail.clone()),
@@ -961,19 +969,7 @@ impl Bm25Backend {
         let shapes = CursorShapes::default();
         let fingerprints: HashMap<_, Fingerprint> = existing
             .iter()
-            .filter_map(|(k, v)| {
-                let stamp: Fingerprint = serde_json::from_str(v).ok()?;
-                if !stamp.split_results
-                    && stamp
-                        .tail
-                        .as_ref()
-                        .is_some_and(|t| !t.history_calls.is_empty())
-                {
-                    // An old tail would retain any incorrectly omitted result.
-                    return None;
-                }
-                Some((k.clone(), stamp))
-            })
+            .filter_map(|(k, v)| serde_json::from_str(v).ok().map(|stamp| (k.clone(), stamp)))
             .collect();
         let plan: Vec<(String, Option<Fingerprint>, bool)> = corpus
             .par_iter()
@@ -1559,7 +1555,6 @@ fn extract_parsed(
                 .is_some_and(|(a, b)| a.matches(b));
             let mut stamp = after.unwrap_or(Fingerprint {
                 version: EXTRACTION_VERSION,
-                split_results: true,
                 signature: None,
                 cursor: None,
                 tail: None,
@@ -1662,7 +1657,6 @@ fn extract_session(
             || empty_parse_is_durable(session));
     let mut stamp = after.unwrap_or(Fingerprint {
         version: EXTRACTION_VERSION,
-        split_results: true,
         signature: None,
         cursor: None,
         tail: None,

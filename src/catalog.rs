@@ -176,6 +176,8 @@ impl Catalog {
         }
         let conn = Connection::open(&path).ok()?;
         conn.busy_timeout(Duration::from_secs(1)).ok()?;
+        // Pruned rows hold titles and prompts of deleted chats; erase the bytes.
+        conn.pragma_update(None, "secure_delete", "ON").ok()?;
         // Once configured, opening a warm cache must remain read-only even
         // while another process holds its WAL write transaction.
         let mode: String = conn
@@ -200,15 +202,8 @@ impl Catalog {
         }
         let mut entries = HashMap::new();
         {
-            // Keep obsolete kinds available to older binaries without loading
-            // their values or revisiting every parent on flush.
             let mut stmt = conn
-                .prepare(
-                    r#"SELECT key, source, fingerprint, value FROM metadata WHERE source = ?1
-                       AND (source != 'claude' OR
-                            (key NOT LIKE '["claude","transcript",%' AND
-                             key NOT LIKE '["claude","transcript-v2",%'))"#,
-                )
+                .prepare("SELECT key, source, fingerprint, value FROM metadata WHERE source = ?1")
                 .ok()?;
             for source in sources {
                 let rows = stmt
@@ -250,10 +245,15 @@ impl Catalog {
             .keys()
             .filter(|k| !self.seen.contains(*k))
             .filter(|key| {
-                let Ok((_, _, path)) = serde_json::from_str::<(String, String, PathBuf)>(key)
+                let Ok((source, kind, path)) =
+                    serde_json::from_str::<(String, String, PathBuf)>(key)
                 else {
                     return false;
                 };
+                // Superseded Claude previews are disposable even for live files.
+                if source == "claude" && matches!(kind.as_str(), "transcript" | "transcript-v2") {
+                    return true;
+                }
                 let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                     return false;
                 };
