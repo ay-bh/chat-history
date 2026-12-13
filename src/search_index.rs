@@ -164,15 +164,26 @@ pub fn prepare_cache() -> Option<PathBuf> {
     crate::cache_dir::prepare_profile(INDEX_FILENAME, &profile_dir(&profile_id()))
 }
 
+fn has_profile_table(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='index_profile')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn profile_matches(conn: &Connection, profile: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM index_profile WHERE id=1 AND profile=?1)",
+        [profile],
+        |r| r.get(0),
+    )?)
+}
+
 // All writers of this generation honor the same first-writer binding.
 // Keep the warm path read-only so searches can share a busy index.
 fn owns_index(conn: &Connection, profile: &str) -> Result<bool> {
-    let bound: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='index_profile')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !bound {
+    if !has_profile_table(conn)? {
         let tx = begin_immediate(conn)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS index_profile (id INTEGER PRIMARY KEY, profile TEXT NOT NULL)")?;
         tx.execute(
@@ -181,11 +192,7 @@ fn owns_index(conn: &Connection, profile: &str) -> Result<bool> {
         )?;
         tx.commit()?;
     }
-    Ok(conn.query_row(
-        "SELECT profile = ?1 FROM index_profile WHERE id=1",
-        [profile],
-        |r| r.get(0),
-    )?)
+    profile_matches(conn, profile)
 }
 
 fn session_key(session: &Session) -> String {
@@ -447,6 +454,37 @@ fn stale_search(
     backend.search(request).ok()
 }
 
+fn refresh_empty_selection(
+    dir: &Path,
+    profile: &str,
+    corpus: &[Session],
+    rebuild: bool,
+    progress: &mut Progress,
+) -> Result<()> {
+    let path = dir.join(INDEX_FILENAME);
+    if !path.is_file() {
+        return Ok(());
+    }
+    // The normal open path can create or claim an index. Here only maintain
+    // an existing one bound to this exact set of provider roots.
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    if !has_profile_table(&conn)? || !profile_matches(&conn, profile)? {
+        return Ok(());
+    }
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let mut backend = Bm25Backend { conn };
+    if rebuild {
+        sync_corpus(&mut backend, corpus, true, progress)?;
+    } else {
+        let live = corpus.iter().map(session_key).collect();
+        backend.prune_missing(&live, &read_existing(&backend.conn)?, false)?;
+    }
+    backend.finish_disk_search(dir);
+    Ok(())
+}
+
 /// CLI orchestration. Cache failures preserve BM25 semantics using an ephemeral
 /// index; malformed user queries remain errors rather than triggering a rebuild.
 pub fn search_corpus(
@@ -455,7 +493,11 @@ pub fn search_corpus(
     directory: Option<&Path>,
     rebuild: bool,
 ) -> Result<Vec<SearchResult>> {
-    if request.limit == 0 || request.sessions.is_empty() {
+    if request.limit == 0 {
+        return Ok(Vec::new());
+    }
+    let empty = request.sessions.is_empty();
+    if empty && (directory.is_none() || crate::scoring::is_uuid(request.query)) {
         return Ok(Vec::new());
     }
     if let Some(results) = direct_session_search(request.sessions, request.query, request.timeframe)
@@ -479,6 +521,16 @@ pub fn search_corpus(
     } else {
         dir
     };
+    if empty {
+        // Filters can exclude every session even when the full corpus is large.
+        // Only an explicit rebuild should reparse that corpus here.
+        if let Err(error) = refresh_empty_selection(dir, &profile, corpus, rebuild, &mut progress) {
+            progress.warn(&format!(
+                "Warning: could not refresh search cache ({error})."
+            ));
+        }
+        return Ok(Vec::new());
+    }
     let mut reset_done = false;
     for attempt in 0..CACHE_MISMATCH_ATTEMPTS {
         let mut backend = match Bm25Backend::open(Some(dir)) {
@@ -549,13 +601,7 @@ pub fn search_corpus(
         match backend.search(request) {
             Ok(results) => match indexed_session_keys_match(&backend.conn, corpus) {
                 Ok(true) => {
-                    // Decided with the connection, started without it: the
-                    // VACUUM must not hold up this process's own close.
-                    let compact = backend.compaction_wanted(dir);
-                    drop(backend);
-                    if compact {
-                        start_compaction(dir);
-                    }
+                    backend.finish_disk_search(dir);
                     return Ok(results);
                 }
                 Ok(false) if attempt + 1 < CACHE_MISMATCH_ATTEMPTS => {}
@@ -952,6 +998,56 @@ impl Bm25Backend {
         Ok(Self { conn })
     }
 
+    fn prune_missing(
+        &self,
+        live: &HashSet<String>,
+        existing: &HashMap<String, String>,
+        rebuild: bool,
+    ) -> Result<usize> {
+        let missing: Vec<&String> = existing.keys().filter(|k| !live.contains(*k)).collect();
+        let gone: Vec<&String> = missing
+            .par_iter()
+            .copied()
+            .filter(|k| source_gone(k))
+            .collect();
+        // A missing mount looks like a mass deletion. Keep the automatic
+        // guard, but honor an explicit rebuild for confirmed missing files.
+        if gone.is_empty() || (!rebuild && gone.len() > 100 && gone.len() * 2 > existing.len()) {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        let tx = begin_immediate(&self.conn)?;
+        for key in gone {
+            removed += tx.execute(
+                "DELETE FROM sessions WHERE key = ?1 AND fingerprint = ?2",
+                params![key, existing[key]],
+            )?;
+        }
+        tx.commit()?;
+        if removed > 0 {
+            // Fold the deletions into the FTS segments a little at a time;
+            // the free list is handed back by `maintain`, not here.
+            let tx = begin_immediate(&self.conn)?;
+            for _ in 0..MERGE_ROUNDS {
+                tx.execute(
+                    "INSERT INTO passages_fts(passages_fts, rank) VALUES('merge', ?1)",
+                    [MERGE_PAGES],
+                )?;
+            }
+            tx.commit()?;
+            let wal = self
+                .conn
+                .path()
+                .map(|p| format!("{p}-wal"))
+                .and_then(|p| fs::metadata(p).ok())
+                .map_or(0, |m| m.len());
+            let _ = self
+                .conn
+                .execute_batch(&format!("PRAGMA wal_checkpoint({})", checkpoint_mode(wal)));
+        }
+        Ok(removed)
+    }
+
     /// Refresh against a complete discovery snapshot, before applying user filters.
     /// Missing sessions are dropped from this disposable cache, never from sources.
     pub fn sync(&mut self, corpus: &[Session], rebuild: bool) -> Result<SyncStats> {
@@ -1018,17 +1114,7 @@ impl Bm25Backend {
             // Best effort: losing this write costs time on the next search only.
             let _ = restamp_sessions(&self.conn, &existing, &restamp);
         }
-        let missing: Vec<&String> = existing.keys().filter(|k| !live.contains(*k)).collect();
-        let gone: Vec<&String> = missing
-            .par_iter()
-            .copied()
-            .filter(|k| source_gone(k))
-            .collect();
-        let removed: Vec<&String> = if gone.len() > 100 && gone.len() * 2 > existing.len() {
-            Vec::new()
-        } else {
-            gone
-        };
+        let removed = self.prune_missing(&live, &existing, rebuild)?;
         let todo: Vec<usize> = (0..corpus.len()).filter(|&i| plan[i].2).collect();
         if crate::cache_dir::trace_enabled() {
             let new = plan
@@ -1045,46 +1131,16 @@ impl Bm25Backend {
                 existing.len(),
                 todo.len(),
                 restamp.len(),
-                removed.len()
+                removed
             );
         }
         let mut stats = SyncStats {
+            removed,
             unchanged: corpus.len() - todo.len(),
             ..SyncStats::default()
         };
-        if removed.is_empty() && todo.is_empty() {
+        if todo.is_empty() {
             return Ok(stats);
-        }
-        if !removed.is_empty() {
-            let tx = begin_immediate(&self.conn)?;
-            for key in &removed {
-                stats.removed += tx.execute(
-                    "DELETE FROM sessions WHERE key = ?1 AND fingerprint = ?2",
-                    params![key, existing[*key]],
-                )?;
-            }
-            tx.commit()?;
-            if stats.removed > 0 {
-                // Fold the deletions into the FTS segments a little at a time;
-                // the free list is handed back by `maintain`, not here.
-                let tx = begin_immediate(&self.conn)?;
-                for _ in 0..MERGE_ROUNDS {
-                    tx.execute(
-                        "INSERT INTO passages_fts(passages_fts, rank) VALUES('merge', ?1)",
-                        [MERGE_PAGES],
-                    )?;
-                }
-                tx.commit()?;
-                let wal = self
-                    .conn
-                    .path()
-                    .map(|p| format!("{p}-wal"))
-                    .and_then(|p| fs::metadata(p).ok())
-                    .map_or(0, |m| m.len());
-                let _ = self
-                    .conn
-                    .execute_batch(&format!("PRAGMA wal_checkpoint({})", checkpoint_mode(wal)));
-            }
         }
         let order = std::collections::hash_map::RandomState::new();
         let mut todo = todo;
@@ -1309,6 +1365,16 @@ fn compaction_due(free: u64, total: u64, last: Option<SystemTime>, now: SystemTi
 }
 
 impl Bm25Backend {
+    // Close the search connection before starting VACUUM so the checkpoint
+    // on close cannot get stuck waiting for our own maintenance process.
+    fn finish_disk_search(self, dir: &Path) {
+        let compact = self.compaction_wanted(dir);
+        drop(self);
+        if compact {
+            start_compaction(dir);
+        }
+    }
+
     /// Whether the free list is worth a VACUUM now (see `compaction_due`).
     fn compaction_wanted(&self, dir: &Path) -> bool {
         let pragma = |name: &str| -> rusqlite::Result<u64> {

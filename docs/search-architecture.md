@@ -204,9 +204,16 @@ is what an active transcript looks like after it was appended to, only the new
 messages are inserted and the title and prompt rows are refreshed in place;
 the stored rows keep their ids. Any other difference (a rewritten or shortened
 transcript) replaces the session's rows, and rebuild requests and
-extraction-version changes always regenerate passages. Sessions absent from the discovery snapshot are removed from the
-index. An unavailable source is therefore indexed again when it returns. Source
-files are never modified.
+extraction-version changes always regenerate passages.
+
+An ordinary text search checks for deleted sessions against the full profile,
+even if no sessions match the filters. With an empty selection it only prunes
+an existing index for that profile. It leaves inaccessible files alone. When
+more than 100 sessions disappear and they account for over half the index,
+automatic pruning pauses in case a volume is offline. An explicit
+`--rebuild-index` bypasses that threshold and refreshes the remaining sessions.
+Pruning removes message rows and search matches. Individual terms can remain
+in full-text segments until SQLite merges them.
 
 **Upkeep.** After removals the FTS5 deletions are folded into the segments by a
 few bounded `merge` passes rather than an `optimize`, which rewrites the whole

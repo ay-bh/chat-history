@@ -97,6 +97,38 @@ fn assert_grok_child_lookup(home: &Path, grok: &Path) {
 }
 
 #[test]
+fn native_child_registry_matches_uuid_case_in_both_directions() {
+    for (id, registered) in [
+        (CHILD.to_owned(), CHILD.to_uppercase()),
+        (CHILD.to_uppercase(), CHILD.to_owned()),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let grok = home.join("grok");
+        let db = session(&grok, &id, "host-native");
+        prompt(&db, 0, json!({"role":"user","content":"childcanary"}));
+        let registry = Connection::open(grok.join("agent-host-daemon/data.sqlite")).unwrap();
+        registry
+            .execute_batch("CREATE TABLE ItemTable(key TEXT PRIMARY KEY, value TEXT)")
+            .unwrap();
+        registry
+            .execute(
+                "INSERT INTO ItemTable VALUES ('agentHostDaemon:subagentChild:1', ?1)",
+                [json!(registered).to_string()],
+            )
+            .unwrap();
+        assert_grok_child_lookup(home, &grok);
+        assert!(search_ids(home, &grok, "childcanary", &[]).is_empty());
+        let all = json_output(
+            home,
+            &grok,
+            &["search", "childcanary", "--sidechains", "--json"],
+        );
+        assert_eq!(all["results"][0]["session_id"], id);
+    }
+}
+
+#[test]
 fn grok_only_listing_and_last_respect_a_cursor_subagent_transcript() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
