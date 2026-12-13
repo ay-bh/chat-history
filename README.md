@@ -132,7 +132,7 @@ ch install-skill
 
 ## Credits
 
-The scoring logic draws on [claude-historian-mcp](https://github.com/Vvkmnn/claude-historian-mcp), [claude-history](https://github.com/raine/claude-history) and [search-sessions](https://github.com/sinzin91/search-sessions). [cursor-history](https://github.com/S2thend/cursor-history) inspired the Cursor transcript parser.
+The original search implementation drew on [claude-historian-mcp](https://github.com/Vvkmnn/claude-historian-mcp), [claude-history](https://github.com/raine/claude-history) and [search-sessions](https://github.com/sinzin91/search-sessions). [CASS](https://github.com/Dicklesworthstone/coding_agent_session_search) informed the current search architecture. [cursor-history](https://github.com/S2thend/cursor-history) inspired the Cursor transcript parser.
 
 ## License
 
