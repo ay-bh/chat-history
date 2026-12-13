@@ -61,6 +61,7 @@ fn closed_wal_snapshot(path: &Path) -> Option<(rusqlite::Connection, tempfile::T
     }
     // fs::copy preserves source permissions. Restrict the directory before
     // creating the snapshot or allowing SQLite to create any sidecars.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {

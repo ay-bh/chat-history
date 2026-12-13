@@ -255,6 +255,23 @@ enum Commands {
     },
 }
 
+/// Hand the terminal to `cmd`. Returns only when it could not be started.
+#[cfg(unix)]
+fn launch(mut cmd: std::process::Command) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    cmd.exec()
+}
+
+/// Windows cannot replace this process with another: run `cmd`, wait for it,
+/// and exit with its status. Returns only when it could not be started.
+#[cfg(not(unix))]
+fn launch(mut cmd: std::process::Command) -> std::io::Error {
+    match cmd.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(err) => err,
+    }
+}
+
 /// Resolve a session id or prefix, or exit: candidates are listed on an
 /// ambiguous prefix so a short id never silently picks the wrong session.
 fn resolve_session_or_exit<'a>(
@@ -846,14 +863,13 @@ fn main() {
                     );
                 }
             }
-            use std::os::unix::process::CommandExt;
             let mut cmd = std::process::Command::new(&bin);
             cmd.args(&args);
             if let Some(dir) = &workdir {
                 println!("cd {}", display::abbreviate_home(&dir.to_string_lossy()));
                 cmd.current_dir(dir);
             }
-            let err = cmd.exec();
+            let err = launch(cmd);
             if session.source.starts_with("cursor") && err.kind() == std::io::ErrorKind::NotFound {
                 eprintln!(
                     "Could not launch {} ({err}). Put the Cursor Agent CLI on PATH to resume this Cursor session.",

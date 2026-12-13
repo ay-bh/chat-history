@@ -217,6 +217,7 @@ fn writable(dir: &Path) -> bool {
 /// or foreign directory at the expected name is refused rather than used.
 /// Returns whether this call created it.
 fn private_dir(dir: &Path) -> Option<bool> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

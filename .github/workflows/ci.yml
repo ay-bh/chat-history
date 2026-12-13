@@ -17,6 +17,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
 
+  # The tests assume Unix; this only keeps the program compiling on Windows.
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: cargo run --locked --bin chat-history -- --version
+
   clippy:
     runs-on: ubuntu-latest
     steps:
