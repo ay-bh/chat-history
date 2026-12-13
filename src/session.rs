@@ -1735,7 +1735,9 @@ pub fn normalize_source_filter(source: Option<&str>) -> Option<String> {
 pub fn load_sessions(source: Option<&str>) -> Vec<Session> {
     let src = normalize_source_filter(source);
     let sources: Vec<&str> = match src.as_deref() {
-        Some("cursor" | "cursor-ide") => vec!["cursor", "cursor-ide", "grok-desktop"],
+        Some("cursor" | "cursor-ide" | "grok-desktop") => {
+            vec!["cursor", "cursor-ide", "grok-desktop"]
+        }
         Some(s) => vec![s],
         None => <Source as clap::ValueEnum>::value_variants()
             .iter()
@@ -1791,57 +1793,62 @@ fn load_selected_sources(source: Option<&str>) -> Vec<Session> {
     if load_all || src.as_deref() == Some("claude") {
         all.extend(load_claude_sessions());
     }
-    let load_agent = load_all || src.as_deref() == Some("cursor");
-    let load_ide = load_all || src.as_deref() == Some("cursor-ide");
+    // A desktop-only listing needs the same mirror classification as search.
+    // Skip Cursor discovery if there are no native chats to classify.
+    let desktop_only = src.as_deref() == Some("grok-desktop");
+    let mut desktop = if desktop_only || load_all {
+        crate::agent_host::native_sessions(None)
+    } else {
+        Vec::new()
+    };
+    // The catalog already covers Cursor, even when we skip live discovery here.
+    if desktop_only && desktop.is_empty() {
+        return desktop;
+    }
+    let load_agent = load_all || desktop_only || src.as_deref() == Some("cursor");
+    let load_ide = load_all || desktop_only || src.as_deref() == Some("cursor-ide");
     if load_agent || load_ide {
         let mut agents = load_cursor_sessions();
-        let (ide, unlisted_children) =
+        let (mut ide, unlisted_children) =
             crate::cursor_ide::load_cursor_ide_sessions_and_unlisted_children();
-        // An IDE read that failed partway lists nothing, but the subagents
-        // it had reached still mark their Agent transcripts as children.
-        for row in &mut agents {
-            row.is_sidechain |= unlisted_children
-                .iter()
-                .any(|id| id.eq_ignore_ascii_case(&row.id));
+        // Collect child flags before dropping empty IDE headers. A partial
+        // read may also identify a child without returning a listing row.
+        let children: HashSet<_> = agents
+            .iter()
+            .chain(&ide)
+            .filter(|s| s.is_sidechain)
+            .map(|s| &s.id)
+            .chain(&unlisted_children)
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        if !children.is_empty() {
+            for row in agents.iter_mut().chain(&mut ide).chain(&mut desktop) {
+                row.is_sidechain |= children.contains(&row.id.to_ascii_lowercase());
+            }
         }
         if load_agent && load_ide {
             all.extend(merge_cursor_sessions(agents, ide));
+        } else if load_agent {
+            all.extend(agents);
         } else {
-            // Either representation can be the only one marking a child.
-            // Preserve source-specific rows and only borrow the child flags.
-            let (mut selected, other) = if load_agent {
-                (agents, ide)
-            } else {
-                (ide, agents)
-            };
-            let children: HashSet<_> = other
-                .into_iter()
-                .filter(|s| s.is_sidechain)
-                .map(|s| s.id.to_ascii_lowercase())
-                .collect();
-            for row in &mut selected {
-                row.is_sidechain |= children.contains(&row.id.to_ascii_lowercase());
-            }
-            // IDE-only listings need messages in SQLite. A matching Agent
-            // transcript remains available through merged discovery and search.
-            if load_ide {
-                selected.retain(|row| row.messages > 0);
-            }
-            all.extend(selected);
+            // IDE-only listings need messages in SQLite.
+            all.extend(ide.into_iter().filter(|s| s.messages > 0));
+        }
+        if !load_all && !desktop_only {
+            desktop = crate::agent_host::native_sessions(Some(&all));
+        }
+        if !desktop.is_empty() {
+            reconcile_grok_mirrors(&mut all, &mut desktop);
+        }
+        if desktop_only {
+            return desktop;
         }
     }
     if load_all || src.as_deref() == Some("codex") {
         all.extend(load_codex_sessions());
     }
-    let load_desktop = load_all || src.as_deref() == Some("grok-desktop");
-    if load_desktop || load_agent || load_ide {
-        let mut desktop = crate::agent_host::native_sessions((!load_desktop).then_some(&all));
-        if !desktop.is_empty() && (load_agent || load_ide) {
-            reconcile_grok_mirrors(&mut all, &mut desktop);
-        }
-        if load_desktop {
-            all.extend(desktop);
-        }
+    if load_all {
+        all.extend(desktop);
     }
     all
 }
