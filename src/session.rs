@@ -1822,7 +1822,8 @@ fn load_selected_sources(source: Option<&str>) -> Vec<Session> {
             for row in &mut selected {
                 row.is_sidechain |= children.contains(&row.id.to_ascii_lowercase());
             }
-            // As in merge_cursor_sessions, an IDE header alone is not a readable chat.
+            // IDE-only listings need messages in SQLite. A matching Agent
+            // transcript remains available through merged discovery and search.
             if load_ide {
                 selected.retain(|row| row.messages > 0);
             }

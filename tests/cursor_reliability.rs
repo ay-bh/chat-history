@@ -1206,4 +1206,42 @@ fn ide_filter_skips_a_newer_header_without_messages_for_listing_and_last() {
         .assert()
         .success()
         .stdout(predicate::str::contains("uniquecache"));
+    command(&tmp)
+        .args(["--source", "cursor-ide", "inspect", "--last"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("uniquecache"));
+}
+
+#[test]
+fn an_empty_ide_header_still_identifies_its_agent_transcript() {
+    let tmp = TempDir::new().unwrap();
+    transcript(&tmp, true);
+    ide_db_with_bubble(&tmp, false);
+    command(&tmp)
+        .args(["--source", "cursor-ide", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID).not());
+    command(&tmp)
+        .args(["search", "uniquecache", "--source", "cursor-ide", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID));
+
+    // The header can be the only record identifying this transcript as a child.
+    rusqlite::Connection::open(tmp.path().join("cursor-user/globalStorage/state.vscdb"))
+        .unwrap()
+        .execute("UPDATE composerHeaders SET isSubagent=1", [])
+        .unwrap();
+    command(&tmp)
+        .args(["--source", "cursor", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID).not());
+    command(&tmp)
+        .args(["--source", "cursor", "--sidechains", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID));
 }
