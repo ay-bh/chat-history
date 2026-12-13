@@ -1182,3 +1182,66 @@ fn a_later_header_read_error_keeps_known_agent_children_hidden() {
             .stdout(predicate::str::contains(ID));
     }
 }
+
+#[test]
+fn ide_filter_skips_a_newer_header_without_messages_for_listing_and_last() {
+    let tmp = TempDir::new().unwrap();
+    ide_db_with_bubble(&tmp, true);
+    let empty = "22222222-0000-4000-8000-000000000002";
+    rusqlite::Connection::open(tmp.path().join("cursor-user/globalStorage/state.vscdb"))
+        .unwrap()
+        .execute(
+            "INSERT INTO composerHeaders VALUES (?1, 1772366400000, 1772366400000, 0, '{}')",
+            [empty],
+        )
+        .unwrap();
+    command(&tmp)
+        .args(["--source", "cursor-ide", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID))
+        .stdout(predicate::str::contains(empty).not());
+    command(&tmp)
+        .args(["--source", "cursor-ide", "view", "--last", "--plain"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("uniquecache"));
+    command(&tmp)
+        .args(["--source", "cursor-ide", "inspect", "--last"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("uniquecache"));
+}
+
+#[test]
+fn an_empty_ide_header_still_identifies_its_agent_transcript() {
+    let tmp = TempDir::new().unwrap();
+    transcript(&tmp, true);
+    ide_db_with_bubble(&tmp, false);
+    command(&tmp)
+        .args(["--source", "cursor-ide", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID).not());
+    command(&tmp)
+        .args(["search", "uniquecache", "--source", "cursor-ide", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID));
+
+    // The header can be the only record identifying this transcript as a child.
+    rusqlite::Connection::open(tmp.path().join("cursor-user/globalStorage/state.vscdb"))
+        .unwrap()
+        .execute("UPDATE composerHeaders SET isSubagent=1", [])
+        .unwrap();
+    command(&tmp)
+        .args(["--source", "cursor", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID).not());
+    command(&tmp)
+        .args(["--source", "cursor", "--sidechains", "-v"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ID));
+}

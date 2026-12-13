@@ -75,6 +75,7 @@ fn headers() -> Vec<Value> {
     vec![
         header(CHAT, "Explain the cache layer", APRIL_2),
         header(OTHER, "Rename the parser", APRIL_2),
+        header("empty", "Empty sidebar entry", APRIL_20),
         child,
     ]
 }
@@ -139,6 +140,7 @@ fn chats_listed_only_in_the_item_table_appear_with_their_title_date_and_project(
     for args in [&[][..], &["--source", "cursor-ide"]] {
         let (rows, stderr) = run(&tmp, args);
         assert_eq!(stderr, "", "a supported database is read without a warning");
+        assert!(!rows.contains("Empty sidebar entry"), "{rows}");
         let row = row_titled(&rows, "Explain the cache layer");
         for expected in [&CHAT[..8], "2026-04-02", "/home/alice/src/myapp"] {
             assert!(row.contains(expected), "{expected}: {row}");
