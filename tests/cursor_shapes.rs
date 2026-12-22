@@ -10,6 +10,7 @@
 mod common;
 
 use assert_cmd::Command;
+use chat_history::search_index::INDEX_FILENAME;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, thread, time::Duration};
 use tempfile::TempDir;
@@ -110,10 +111,10 @@ fn search(tmp: &TempDir, query: &str) -> String {
 }
 
 fn stored_stamp(tmp: &TempDir) -> Value {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache").join(INDEX_FILENAME)).unwrap();
     let raw: String = conn
         .query_row(
-            "SELECT fingerprint FROM sessions WHERE key LIKE ?1",
+            "SELECT fingerprint FROM sessions WHERE id = (SELECT session_id FROM session_keys WHERE key LIKE ?1)",
             [format!("[\"cursor-ide\",\"{ID}\"%")],
             |r| r.get(0),
         )
@@ -122,9 +123,9 @@ fn stored_stamp(tmp: &TempDir) -> Value {
 }
 
 fn set_verified(tmp: &TempDir, verified_ms: u64) {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache").join(INDEX_FILENAME)).unwrap();
     conn.execute(
-        "UPDATE sessions SET fingerprint = json_set(fingerprint, '$.cursor.verified', ?2) WHERE key LIKE ?1",
+        "UPDATE sessions SET fingerprint = json_set(fingerprint, '$.cursor.verified', ?2) WHERE id = (SELECT session_id FROM session_keys WHERE key LIKE ?1)",
         rusqlite::params![format!("[\"cursor-ide\",\"{ID}\"%"), verified_ms],
     )
     .unwrap();
