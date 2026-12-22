@@ -61,11 +61,11 @@ similarity calculation so the meaning of that option does not change.
 
 ## Storage
 
-The index is `search-v4.db` under the cache directory, separate from the
+The index is `search-v5.db` under the cache directory, separate from the
 metadata cache. The first writer binds it to a hash of the provider roots in
-`index_profile`. Other profiles use `profile-<hash>/search-v4.db`. Older
-clients continue to use the separate v3 file, which is emptied in place once
-nothing has written to it for a week, like the v1 and v2 files before it. A
+`index_profile`. Other profiles use `profile-<hash>/search-v5.db`. Older
+clients continue to use their own file (v1 to v4), which is emptied in place
+once nothing has written to it for a week. A
 symlink, or a file without the index tables, is left alone. New directories and
 files use Unix modes 0700 and 0600. Both databases set `secure_delete`; in
 the metadata cache, a deleted chat's title and prompt preview are overwritten
@@ -76,9 +76,11 @@ and re-verified session by session on the next sync (`cache_dir.rs`).
 
 | Relation | Purpose |
 |---|---|
-| `sessions` | Composite source/ID/path identity and freshness fingerprint. |
-| `messages` | Original serialized message, ordinal, timestamp and scope flags. |
+| `sessions` | Integer id, hash of the source/ID/path identity and freshness fingerprint. |
+| `session_keys` | The source/ID/path identity as text, read only to check whether a missing session's source is gone. |
+| `messages` | Original serialized message and ordinal. |
 | `passages` | Message reference and bounded searchable text or metadata fields. |
+| `candidates` | One row per passage with what ranking needs: message, session, ordinal, timestamp and scope flags. |
 | `passages_fts` | External-content full-text index over the passage fields. |
 | `allowed_sessions` (temporary) | Per-request filter selection, avoiding large SQL `IN` lists. |
 
@@ -97,6 +99,13 @@ so chunking never invents a word prefix. Titles, project, branch and
 first-prompt previews are separate metadata passages. A first prompt takes the
 timestamp of a matching source user message, never an unrelated first message
 or the session modification time. Title metadata uses session activity time.
+
+A search usually starts with the index outside the page cache, where each read
+of a separate page costs about 0.1 ms, so what every search reads is kept small.
+Ranking visits every match, hundreds of thousands for common words, and reads
+only the full-text index and `candidates`, never the tables that hold text.
+Each sync loads every `sessions` row, so a fingerprint stores hashes of the
+session's metadata and source state rather than the values.
 
 Ranking sorts only message IDs and scores. Original payloads are loaded for
 selected candidates alone, and each message is hydrated once from its strongest

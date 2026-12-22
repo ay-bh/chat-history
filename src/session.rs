@@ -2216,7 +2216,9 @@ pub struct ClaudeTail {
     pub pre: String,
     /// Messages produced so far: the ordinal base for the next ones.
     pub messages: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_next_assistant: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_calls: Vec<String>,
 }
 

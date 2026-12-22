@@ -7,6 +7,7 @@
 mod common;
 
 use assert_cmd::Command;
+use chat_history::search_index::INDEX_FILENAME;
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::PathBuf, thread, time::Duration};
 use tempfile::TempDir;
@@ -83,10 +84,10 @@ fn search(tmp: &TempDir, query: &str) -> String {
 }
 
 fn stamp(tmp: &TempDir) -> Value {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache").join(INDEX_FILENAME)).unwrap();
     let raw: String = conn
         .query_row(
-            "SELECT fingerprint FROM sessions WHERE key LIKE ?1",
+            "SELECT fingerprint FROM sessions WHERE id = (SELECT session_id FROM session_keys WHERE key LIKE ?1)",
             [format!("[\"claude\",\"{ID}\"%")],
             |r| r.get(0),
         )
@@ -95,9 +96,9 @@ fn stamp(tmp: &TempDir) -> Value {
 }
 
 fn stored_ids(tmp: &TempDir) -> Vec<i64> {
-    let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("cache").join(INDEX_FILENAME)).unwrap();
     let mut stmt = conn
-        .prepare("SELECT id FROM messages WHERE session_key LIKE ?1 ORDER BY ordinal")
+        .prepare("SELECT id FROM messages WHERE session_id = (SELECT session_id FROM session_keys WHERE key LIKE ?1) ORDER BY ordinal")
         .unwrap();
     stmt.query_map([format!("%{ID}%")], |r| r.get(0))
         .unwrap()
@@ -408,9 +409,10 @@ fn a_stamp_from_another_extraction_version_is_parsed_from_the_start() {
     assert!(!search(&tmp, "fulmarword").is_empty());
     let before = stored_ids(&tmp);
     {
-        let conn = rusqlite::Connection::open(tmp.path().join("cache/search-v4.db")).unwrap();
+        let conn =
+            rusqlite::Connection::open(tmp.path().join("cache").join(INDEX_FILENAME)).unwrap();
         conn.execute(
-            "UPDATE sessions SET fingerprint = json_set(fingerprint, '$.version', 1) WHERE key LIKE ?1",
+            "UPDATE sessions SET fingerprint = json_set(fingerprint, '$.version', 1) WHERE id = (SELECT session_id FROM session_keys WHERE key LIKE ?1)",
             [format!("[\"claude\",\"{ID}\"%")],
         )
         .unwrap();

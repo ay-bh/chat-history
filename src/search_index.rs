@@ -26,13 +26,18 @@ pub type SearchError = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, SearchError>;
 // v3 is still writable by clients that ignore profile ownership. Never
 // adopt or seed from their shared database.
-pub const INDEX_FILENAME: &str = "search-v4.db";
+pub const INDEX_FILENAME: &str = "search-v5.db";
 /// Earlier generations have another schema: v1 wrote full-text rows through
-/// an insert trigger, v2 had no tool-output column, v3 had no profile owner. An
-/// older binary sharing the directory would recreate its own schema, so they
-/// are not migrated in place: a new file is used and the old one emptied once
-/// idle.
-const PREVIOUS_INDEX_FILENAMES: [&str; 3] = ["search-v1.db", "search-v2.db", "search-v3.db"];
+/// an insert trigger, v2 had no tool-output column, v3 had no profile owner, v4
+/// ranked from the tables that hold message text. An older binary sharing the
+/// directory would recreate its own schema, so they are not migrated in place:
+/// a new file is used and the old one emptied once idle.
+const PREVIOUS_INDEX_FILENAMES: [&str; 4] = [
+    "search-v1.db",
+    "search-v2.db",
+    "search-v3.db",
+    "search-v4.db",
+];
 const PREVIOUS_INDEX_GRACE: Duration = Duration::from_secs(7 * 86_400);
 /// An emptied database is a few pages; anything at or below this is done.
 const RECLAIMED_SIZE: u64 = 64 * 1024;
@@ -81,6 +86,21 @@ const SNIPPET_CHARS: usize = 400;
 /// conversation text at 1.0: long logs repeat a term many times and would
 /// otherwise outrank the message where it was discussed.
 const TOOL_OUTPUT_WEIGHT: f64 = 0.3;
+
+/// Every match with what ranking needs. A common word matches hundreds of
+/// thousands of passages, so this must not read `passages` or `messages`: they
+/// hold the text, and one read per match takes seconds when the index is not
+/// in the page cache.
+const CANDIDATES_SQL: &str = "
+    SELECT message_id, session_id, -bm25(passages_fts, 1.0, 3.0, 2.0, 0.5, 0.5, ?4),
+           candidates.id, ordinal, timestamp
+    FROM passages_fts
+    JOIN candidates ON candidates.id = passages_fts.rowid
+    WHERE passages_fts MATCH ?1
+      AND (?2 IS NULL OR timestamp >= ?2 OR ordinal = 0)
+      AND (?3 != 'errors' OR errors = 1)
+      AND (?3 != 'tools' OR tools = 1)
+      AND (?3 != 'files' OR files = 1)";
 
 pub(crate) fn grouped_message_oversample(limit: usize) -> usize {
     limit.saturating_mul(6)
@@ -200,13 +220,22 @@ fn session_key(session: &Session) -> String {
     serde_json::to_string(&(&session.source, &session.id, &session.file)).unwrap()
 }
 
+/// What the index identifies a session by. Every search reads all of them, so
+/// the text key itself is kept apart, in `session_keys`.
+type KeyHash = [u8; 16];
+
+fn key_hash(session: &Session) -> KeyHash {
+    let mut hash = KeyHash::default();
+    hash.copy_from_slice(&blake3::hash(session_key(session).as_bytes()).as_bytes()[..16]);
+    hash
+}
+
 fn indexed_session_keys_match(conn: &Connection, corpus: &[Session]) -> Result<bool> {
-    let expected: HashSet<String> = corpus.iter().map(session_key).collect();
-    let mut stmt = conn.prepare("SELECT key FROM sessions")?;
+    let mut stmt = conn.prepare("SELECT key_hash FROM sessions")?;
     let indexed = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
-    Ok(expected.is_subset(&indexed))
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<HashSet<KeyHash>>>()?;
+    Ok(corpus.iter().all(|s| indexed.contains(&key_hash(s))))
 }
 
 fn source_gone(key: &str) -> bool {
@@ -478,7 +507,7 @@ fn refresh_empty_selection(
     if rebuild {
         sync_corpus(&mut backend, corpus, true, progress)?;
     } else {
-        let live = corpus.iter().map(session_key).collect();
+        let live = corpus.iter().map(key_hash).collect();
         backend.prune_missing(&live, &read_existing(&backend.conn)?, false)?;
     }
     backend.finish_disk_search(dir);
@@ -651,15 +680,33 @@ struct CursorStamp {
 #[derive(Clone, Deserialize, Serialize)]
 struct Fingerprint {
     version: u32,
+    /// Hashes of the session's metadata and of its source's state, in that
+    /// order (see `signature`). Every search loads all of these records, so
+    /// they hold no session text.
     signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<CursorStamp>,
     /// Where the last parse of a Claude transcript stopped, so the next one
     /// can continue from there.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tail: Option<ClaudeTail>,
 }
 
+const SIGNATURE_PART: usize = 32;
+
+fn signature(session: &Session, source: &impl Serialize) -> Option<String> {
+    let part = |json: String| blake3::hash(json.as_bytes()).to_hex()[..SIGNATURE_PART].to_owned();
+    Some(part(serde_json::to_string(session).ok()?) + &part(serde_json::to_string(source).ok()?))
+}
+
 impl Fingerprint {
+    /// Whether both describe the same session metadata, whatever became of
+    /// the source.
+    fn same_metadata(&self, other: &Self) -> bool {
+        let metadata = |f: &Self| Some(f.signature.as_ref()?.get(..SIGNATURE_PART)?.to_owned());
+        metadata(self).is_some_and(|m| Some(m) == metadata(other))
+    }
+
     fn matches(&self, other: &Self) -> bool {
         self.version == other.version
             && self.signature.is_some()
@@ -827,12 +874,10 @@ fn fingerprint(
     } else {
         None
     };
-    let signature = serde_json::to_string(&(
+    let signature = signature(
         session,
-        source,
-        cursor.as_ref().map(|c| (&c.path, &c.digest)),
-    ))
-    .ok()?;
+        &(source, cursor.as_ref().map(|c| (&c.path, &c.digest))),
+    )?;
     Some(Fingerprint {
         version: EXTRACTION_VERSION,
         signature: Some(signature),
@@ -853,13 +898,10 @@ fn unchanged_small_claude(
     if session.source != "claude" || previous.version != EXTRACTION_VERSION {
         return false;
     }
-    let (Some(tail), Some(old)) = (&previous.tail, &previous.signature) else {
+    let Some(tail) = &previous.tail else {
         return false;
     };
-    let Ok((saved, _, _)) = serde_json::from_str::<(Session, String, Option<()>)>(old) else {
-        return false;
-    };
-    &saved == session
+    now.same_metadata(previous)
         && tail.covers_unchanged_file(Path::new(&session.file))
         && fingerprint(session, Some(previous), shapes, false)
             .is_some_and(|after| now.matches(&after))
@@ -935,42 +977,46 @@ impl Bm25Backend {
             }
         }
         let core_tables: i64 = conn.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name IN ('sessions', 'messages', 'passages')",
+            "SELECT count(*) FROM sqlite_schema WHERE name IN (
+             'sessions', 'session_keys', 'messages', 'passages', 'candidates')",
             [],
             |r| r.get(0),
         )?;
-        if core_tables != 0 && core_tables != 3 {
+        if core_tables != 0 && core_tables != 5 {
             return Err("Search cache has incomplete message tables; remove the disposable search database to recreate it.".into());
         }
         let initialized: bool = conn.query_row(
-            "SELECT count(*) = 7 FROM sqlite_schema WHERE name IN (
-             'sessions', 'messages', 'messages_session', 'passages', 'passages_message',
-             'passages_fts', 'passages_delete')",
+            "SELECT count(*) = 9 FROM sqlite_schema WHERE name IN (
+             'sessions', 'session_keys', 'messages', 'messages_session', 'passages',
+             'passages_message', 'candidates', 'passages_fts', 'passages_delete')",
             [],
             |r| r.get(0),
         )?;
         if !initialized {
             let tx = begin_immediate(&conn)?;
             let initialized: bool = tx.query_row(
-                "SELECT count(*) = 7 FROM sqlite_schema WHERE name IN (
-                 'sessions', 'messages', 'messages_session', 'passages', 'passages_message',
-                 'passages_fts', 'passages_delete')",
+                "SELECT count(*) = 9 FROM sqlite_schema WHERE name IN (
+                 'sessions', 'session_keys', 'messages', 'messages_session', 'passages',
+                 'passages_message', 'candidates', 'passages_fts', 'passages_delete')",
                 [],
                 |r| r.get(0),
             )?;
             if !initialized {
                 tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
-                key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL
+                id INTEGER PRIMARY KEY,
+                key_hash BLOB NOT NULL UNIQUE, fingerprint TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS session_keys (
+                session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                key TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY,
-                session_key TEXT NOT NULL REFERENCES sessions(key) ON DELETE CASCADE,
-                ordinal INTEGER NOT NULL, payload TEXT NOT NULL,
-                timestamp INTEGER, errors INTEGER NOT NULL, tools INTEGER NOT NULL,
-                files INTEGER NOT NULL
+                session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                ordinal INTEGER NOT NULL, payload TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS messages_session ON messages(session_key);
+             CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, ordinal);
              CREATE TABLE IF NOT EXISTS passages (
                 id INTEGER PRIMARY KEY,
                 message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -978,6 +1024,12 @@ impl Bm25Backend {
                 project TEXT NOT NULL, branch TEXT NOT NULL, tool TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS passages_message ON passages(message_id);
+             CREATE TABLE IF NOT EXISTS candidates (
+                id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL,
+                session_id INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+                timestamp INTEGER, errors INTEGER NOT NULL, tools INTEGER NOT NULL,
+                files INTEGER NOT NULL
+             );
              CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
                 content, title, prompt, project, branch, tool,
                 content='passages', content_rowid='id',
@@ -986,6 +1038,7 @@ impl Bm25Backend {
              CREATE TRIGGER IF NOT EXISTS passages_delete AFTER DELETE ON passages BEGIN
                 INSERT INTO passages_fts(passages_fts, rowid, content, title, prompt, project, branch, tool)
                 VALUES ('delete', old.id, old.content, old.title, old.prompt, old.project, old.branch, old.tool);
+                DELETE FROM candidates WHERE id = old.id;
              END;",
         )?;
                 tx.execute(
@@ -1000,15 +1053,27 @@ impl Bm25Backend {
 
     fn prune_missing(
         &self,
-        live: &HashSet<String>,
-        existing: &HashMap<String, String>,
+        live: &HashSet<KeyHash>,
+        existing: &HashMap<KeyHash, String>,
         rebuild: bool,
     ) -> Result<usize> {
-        let missing: Vec<&String> = existing.keys().filter(|k| !live.contains(*k)).collect();
-        let gone: Vec<&String> = missing
+        let mut missing: Vec<(&KeyHash, String)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT key FROM session_keys
+                 WHERE session_id = (SELECT id FROM sessions WHERE key_hash = ?1)",
+            )?;
+            for hash in existing.keys().filter(|k| !live.contains(*k)) {
+                // No key: another process removed the session since.
+                if let Some(key) = stmt.query([hash])?.next()? {
+                    missing.push((hash, key.get(0)?));
+                }
+            }
+        }
+        let gone: Vec<&KeyHash> = missing
             .par_iter()
-            .copied()
-            .filter(|k| source_gone(k))
+            .filter(|(_, key)| source_gone(key))
+            .map(|(hash, _)| *hash)
             .collect();
         // A missing mount looks like a mass deletion. Keep the automatic
         // guard, but honor an explicit rebuild for confirmed missing files.
@@ -1017,10 +1082,10 @@ impl Bm25Backend {
         }
         let mut removed = 0;
         let tx = begin_immediate(&self.conn)?;
-        for key in gone {
+        for hash in gone {
             removed += tx.execute(
-                "DELETE FROM sessions WHERE key = ?1 AND fingerprint = ?2",
-                params![key, existing[key]],
+                "DELETE FROM sessions WHERE key_hash = ?1 AND fingerprint = ?2",
+                params![hash, existing[hash]],
             )?;
         }
         tx.commit()?;
@@ -1060,17 +1125,17 @@ impl Bm25Backend {
         rebuild: bool,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<SyncStats> {
-        let live: HashSet<String> = corpus.iter().map(session_key).collect();
+        let live: HashSet<KeyHash> = corpus.iter().map(key_hash).collect();
         let existing = read_existing(&self.conn)?;
         let shapes = CursorShapes::default();
         let fingerprints: HashMap<_, Fingerprint> = existing
             .iter()
-            .filter_map(|(k, v)| serde_json::from_str(v).ok().map(|stamp| (k.clone(), stamp)))
+            .filter_map(|(k, v)| serde_json::from_str(v).ok().map(|stamp| (*k, stamp)))
             .collect();
-        let plan: Vec<(String, Option<Fingerprint>, bool)> = corpus
+        let plan: Vec<(KeyHash, Option<Fingerprint>, bool)> = corpus
             .par_iter()
             .map(|session| {
-                let key = session_key(session);
+                let key = key_hash(session);
                 let previous = fingerprints.get(&key);
                 let before = fingerprint(session, previous, &shapes, false);
                 let skip = !rebuild
@@ -1097,7 +1162,7 @@ impl Bm25Backend {
         // A shared Cursor database changes far more often than any one
         // conversation in it. Save the new observation with the unchanged
         // digest; otherwise every later search re-hashes every conversation.
-        let restamp: Vec<(&String, String)> = plan
+        let restamp: Vec<(&KeyHash, String)> = plan
             .iter()
             .filter(|(_, _, parse)| !parse)
             .filter_map(|(key, stamp, _)| {
@@ -1144,7 +1209,7 @@ impl Bm25Backend {
         }
         let order = std::collections::hash_map::RandomState::new();
         let mut todo = todo;
-        todo.sort_by_cached_key(|&i| order.hash_one(&plan[i].0));
+        todo.sort_by_cached_key(|&i| order.hash_one(plan[i].0));
         let refreshing = todo.len();
         let mut refreshed = 0;
         let source_bytes = |i: usize| {
@@ -1158,7 +1223,7 @@ impl Bm25Backend {
         for batch in batches(&todo, source_bytes, PARSE_BATCH_SIZE, PARSE_BATCH_BYTES) {
             let mut need = Vec::with_capacity(batch.len());
             for &i in &batch {
-                let current = current_fingerprint(&self.conn, &plan[i].0)?;
+                let current = stored_session(&self.conn, &plan[i].0)?.map(|s| s.fingerprint);
                 if published_elsewhere(&current, existing.get(&plan[i].0), plan[i].1.as_ref()) {
                     stats.unchanged += 1;
                     refreshed += 1;
@@ -1184,7 +1249,8 @@ impl Bm25Backend {
                     let newest: Option<usize> = self
                         .conn
                         .query_row(
-                            "SELECT max(ordinal) FROM messages WHERE session_key = ?1",
+                            "SELECT max(ordinal) FROM messages
+                             WHERE session_id = (SELECT id FROM sessions WHERE key_hash = ?1)",
                             [&plan[i].0],
                             |r| r.get(0),
                         )
@@ -1245,8 +1311,7 @@ impl Bm25Backend {
                 .collect();
             let mut writes = Vec::new();
             for (i, unreadable, (stamp, extracted, from)) in prepared {
-                let key = &plan[i].0;
-                let current = current_fingerprint(&self.conn, key)?;
+                let current = stored_session(&self.conn, &plan[i].0)?;
                 if unreadable && current.is_some() {
                     // A transcript that could not be read keeps the rows and
                     // the stamp it has; the stamp no longer matches the file,
@@ -1254,10 +1319,13 @@ impl Bm25Backend {
                     stats.unchanged += 1;
                     refreshed += 1;
                     progress(refreshed, refreshing);
-                } else if from.is_none()
+                } else if let Some(current) = current.as_ref().filter(|c| c.fingerprint == stamp)
+                    && from.is_none()
                     && !rebuild
-                    && current.as_deref() == Some(stamp.as_str())
-                    && matches!(stored_rows(&self.conn, key, &extracted)?, Stored::Identical)
+                    && matches!(
+                        stored_rows(&self.conn, current.id, &extracted)?,
+                        Stored::Identical
+                    )
                 {
                     stats.unchanged += 1;
                     refreshed += 1;
@@ -1273,14 +1341,14 @@ impl Bm25Backend {
             let tx = begin_immediate(&self.conn)?;
             for (i, unreadable, stamp, extracted, from, seen) in writes {
                 let key = &plan[i].0;
-                let current = current_fingerprint(&tx, key)?;
+                let current = stored_session(&tx, key)?;
                 if unreadable && current.is_some() {
                     // Published by another process since it was checked.
                     stats.unchanged += 1;
                 } else if current != seen
                     && current
-                        .as_deref()
-                        .and_then(|c| serde_json::from_str::<Fingerprint>(c).ok())
+                        .as_ref()
+                        .and_then(|c| serde_json::from_str::<Fingerprint>(&c.fingerprint).ok())
                         .zip(serde_json::from_str::<Fingerprint>(&stamp).ok())
                         .is_some_and(|(c, s)| c.matches(&s))
                 {
@@ -1290,8 +1358,8 @@ impl Bm25Backend {
                     // If another process published since they were read, the
                     // partial extraction is dropped and the next sync parses
                     // the transcript again.
-                    if current == seen
-                        && append_tail(&tx, &corpus[i], key, &stamp, extracted, from)?
+                    if let Some(current) = current.filter(|c| seen.as_ref() == Some(c))
+                        && append_tail(&tx, &corpus[i], current.id, &stamp, extracted, from)?
                     {
                         stats.updated += 1;
                     }
@@ -1300,7 +1368,7 @@ impl Bm25Backend {
                         &tx,
                         &corpus[i],
                         key,
-                        current.as_deref(),
+                        current.as_ref(),
                         &stamp,
                         extracted,
                         rebuild,
@@ -1484,8 +1552,8 @@ pub fn maintain(dir: &Path) -> Result<()> {
 
 fn restamp_sessions(
     conn: &Connection,
-    existing: &HashMap<String, String>,
-    restamp: &[(&String, String)],
+    existing: &HashMap<KeyHash, String>,
+    restamp: &[(&KeyHash, String)],
 ) -> Result<()> {
     // Best effort, so never wait for the lock: another process may be
     // publishing for seconds, or vacuuming the file. The next search redoes
@@ -1498,7 +1566,7 @@ fn restamp_sessions(
     };
     {
         let mut update = tx.prepare_cached(
-            "UPDATE sessions SET fingerprint = ?2 WHERE key = ?1 AND fingerprint = ?3",
+            "UPDATE sessions SET fingerprint = ?2 WHERE key_hash = ?1 AND fingerprint = ?3",
         )?;
         for (key, stamp) in restamp {
             update.execute(params![key, stamp, existing[*key]])?;
@@ -1508,9 +1576,9 @@ fn restamp_sessions(
     Ok(())
 }
 
-fn read_existing(conn: &Connection) -> Result<HashMap<String, String>> {
+fn read_existing(conn: &Connection) -> Result<HashMap<KeyHash, String>> {
     Ok(conn
-        .prepare("SELECT key, fingerprint FROM sessions")?
+        .prepare("SELECT key_hash, fingerprint FROM sessions")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -1538,11 +1606,23 @@ fn begin_immediate(conn: &Connection) -> Result<Transaction<'_>> {
     }
 }
 
-fn current_fingerprint(conn: &Connection, key: &str) -> Result<Option<String>> {
-    match conn
-        .prepare_cached("SELECT fingerprint FROM sessions WHERE key = ?1")?
-        .query_row([key], |r| r.get(0))
-    {
+/// A session's row. SQLite can give the id of a removed session to the next one
+/// added, so a write looks the session up again inside its own transaction.
+#[derive(PartialEq)]
+struct StoredSession {
+    id: i64,
+    fingerprint: String,
+}
+
+fn stored_session(conn: &Connection, key: &KeyHash) -> Result<Option<StoredSession>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT id, fingerprint FROM sessions WHERE key_hash = ?1")?;
+    match stmt.query_row([key], |r| {
+        Ok(StoredSession {
+            id: r.get(0)?,
+            fingerprint: r.get(1)?,
+        })
+    }) {
         Ok(v) => Ok(Some(v)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
@@ -1656,41 +1736,42 @@ fn extract_parsed(
 fn append_tail(
     tx: &Connection,
     session: &Session,
-    key: &str,
+    session_id: i64,
     stamp: &str,
     extracted: Extracted,
     from: usize,
 ) -> Result<bool> {
     let newest: Option<usize> = tx.query_row(
-        "SELECT max(ordinal) FROM messages WHERE session_key = ?1",
-        [key],
+        "SELECT max(ordinal) FROM messages WHERE session_id = ?1",
+        [session_id],
         |r| r.get(0),
     )?;
-    let exists: i64 = tx.query_row("SELECT count(*) FROM sessions WHERE key = ?1", [key], |r| {
-        r.get(0)
-    })?;
-    if exists == 0 || newest.is_some_and(|n| n >= from + 2) {
+    if newest.is_some_and(|n| n >= from + 2) {
         return Ok(false);
     }
     tx.execute(
-        "UPDATE sessions SET fingerprint = ?2 WHERE key = ?1",
-        params![key, stamp],
+        "UPDATE sessions SET fingerprint = ?2 WHERE id = ?1",
+        params![session_id, stamp],
     )?;
     let mut stored = tx.prepare_cached(
-        "SELECT id, payload FROM messages WHERE session_key = ?1 AND ordinal = ?2",
+        "SELECT id, payload FROM messages WHERE session_id = ?1 AND ordinal = ?2",
     )?;
     for (ordinal, message, metadata) in &extracted {
         if *metadata {
             let row: Option<(i64, String)> = stored
-                .query_row(params![key, *ordinal], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row(params![session_id, *ordinal], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .ok();
             match row {
                 Some((_, payload)) if payload == serde_json::to_string(message)? => {}
-                Some((id, _)) => replace_message(tx, id, session, message, true)?,
-                None => insert_message(tx, key, session, message, *ordinal, true)?,
+                Some((id, _)) => {
+                    replace_message(tx, id, session_id, session, message, *ordinal, true)?
+                }
+                None => insert_message(tx, session_id, session, message, *ordinal, true)?,
             }
         } else {
-            insert_message(tx, key, session, message, *ordinal, false)?;
+            insert_message(tx, session_id, session, message, *ordinal, false)?;
         }
     }
     Ok(true)
@@ -1782,11 +1863,11 @@ enum Stored {
     },
 }
 
-fn stored_rows(conn: &Connection, key: &str, extracted: &Extracted) -> Result<Stored> {
+fn stored_rows(conn: &Connection, session_id: i64, extracted: &Extracted) -> Result<Stored> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, ordinal, payload FROM messages WHERE session_key = ?1 ORDER BY ordinal",
+        "SELECT id, ordinal, payload FROM messages WHERE session_id = ?1 ORDER BY ordinal",
     )?;
-    let mut rows = stmt.query([key])?;
+    let mut rows = stmt.query([session_id])?;
     let mut replace = Vec::new();
     let mut keep = 0;
     let mut diverged = false;
@@ -1821,24 +1902,26 @@ fn stored_rows(conn: &Connection, key: &str, extracted: &Extracted) -> Result<St
 fn publish_session(
     tx: &Connection,
     session: &Session,
-    key: &str,
-    current: Option<&str>,
+    key: &KeyHash,
+    current: Option<&StoredSession>,
     stamp: &str,
     extracted: Extracted,
     rebuild: bool,
 ) -> Result<()> {
-    let same_version = current
-        .and_then(|value| serde_json::from_str::<Fingerprint>(value).ok())
-        .is_some_and(|value| value.version == EXTRACTION_VERSION);
-    // `same_version` implies the session row exists, so the fast paths below
-    // only ever add to or restamp an indexed session.
-    if !rebuild && same_version {
-        match stored_rows(tx, key, &extracted)? {
+    let same_version = |current: &&StoredSession| {
+        serde_json::from_str::<Fingerprint>(&current.fingerprint)
+            .is_ok_and(|value| value.version == EXTRACTION_VERSION)
+    };
+    if let Some(current) = current.filter(same_version)
+        && !rebuild
+    {
+        let id = current.id;
+        match stored_rows(tx, id, &extracted)? {
             Stored::Identical => {
-                if current != Some(stamp) {
+                if current.fingerprint != stamp {
                     tx.execute(
-                        "UPDATE sessions SET fingerprint = ?2 WHERE key = ?1",
-                        params![key, stamp],
+                        "UPDATE sessions SET fingerprint = ?2 WHERE id = ?1",
+                        params![id, stamp],
                     )?;
                 }
                 return Ok(());
@@ -1852,24 +1935,24 @@ fn publish_session(
                 trim,
             } => {
                 tx.execute(
-                    "UPDATE sessions SET fingerprint = ?2 WHERE key = ?1",
-                    params![key, stamp],
+                    "UPDATE sessions SET fingerprint = ?2 WHERE id = ?1",
+                    params![id, stamp],
                 )?;
-                for (id, n) in replace {
-                    let (_, message, metadata) = &extracted[n];
-                    replace_message(tx, id, session, message, *metadata)?;
+                for (row, n) in replace {
+                    let (ordinal, message, metadata) = &extracted[n];
+                    replace_message(tx, row, id, session, message, *ordinal, *metadata)?;
                 }
                 if trim {
                     // Ordinals increase along the rows, so everything after
                     // the last kept row goes.
                     let last_kept = keep.checked_sub(1).map_or(-1, |n| extracted[n].0 as i64);
                     tx.execute(
-                        "DELETE FROM messages WHERE session_key = ?1 AND ordinal > ?2",
-                        params![key, last_kept],
+                        "DELETE FROM messages WHERE session_id = ?1 AND ordinal > ?2",
+                        params![id, last_kept],
                     )?;
                 }
                 for (ordinal, message, metadata) in &extracted[keep..] {
-                    insert_message(tx, key, session, message, *ordinal, *metadata)?;
+                    insert_message(tx, id, session, message, *ordinal, *metadata)?;
                 }
                 return Ok(());
             }
@@ -1878,12 +1961,20 @@ fn publish_session(
     // The cascading delete is a multi-write statement and takes a savepoint,
     // which makes FTS5 flush; a session absent from the index has nothing to
     // remove.
-    if current.is_some() {
-        tx.execute("DELETE FROM sessions WHERE key = ?1", [key])?;
+    if let Some(current) = current {
+        tx.execute("DELETE FROM sessions WHERE id = ?1", [current.id])?;
     }
-    tx.execute("INSERT INTO sessions VALUES (?1, ?2)", params![key, stamp])?;
+    tx.execute(
+        "INSERT INTO sessions(key_hash, fingerprint) VALUES (?1, ?2)",
+        params![key, stamp],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO session_keys VALUES (?1, ?2)",
+        params![id, session_key(session)],
+    )?;
     for (ordinal, message, metadata) in extracted {
-        insert_message(tx, key, session, &message, ordinal, metadata)?;
+        insert_message(tx, id, session, &message, ordinal, metadata)?;
     }
     Ok(())
 }
@@ -1953,28 +2044,18 @@ fn passages(content: &str) -> Vec<&str> {
 
 fn insert_message(
     conn: &Connection,
-    key: &str,
+    session_id: i64,
     session: &Session,
     message: &Message,
     ordinal: usize,
     metadata: bool,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO messages(session_key, ordinal, payload, timestamp, errors, tools, files)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            key,
-            ordinal,
-            serde_json::to_string(message)?,
-            parse_any_timestamp(&message.timestamp).map(|t| t.timestamp_millis()),
-            !metadata
-                && (!message.error_patterns.is_empty()
-                    || message.content_lower().contains("error")),
-            !message.tool_uses.is_empty(),
-            !message.files_referenced.is_empty()
-        ],
+        "INSERT INTO messages(session_id, ordinal, payload) VALUES (?1, ?2, ?3)",
+        params![session_id, ordinal, serde_json::to_string(message)?],
     )?;
-    write_passages(conn, conn.last_insert_rowid(), session, message, metadata)
+    let id = conn.last_insert_rowid();
+    write_passages(conn, id, session_id, session, message, ordinal, metadata)
 }
 
 /// Rewrites an indexed message in place, keeping its id: the row itself and
@@ -1983,33 +2064,27 @@ fn insert_message(
 fn replace_message(
     conn: &Connection,
     id: i64,
+    session_id: i64,
     session: &Session,
     message: &Message,
+    ordinal: usize,
     metadata: bool,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE messages SET payload = ?2, timestamp = ?3, errors = ?4, tools = ?5, files = ?6
-         WHERE id = ?1",
-        params![
-            id,
-            serde_json::to_string(message)?,
-            parse_any_timestamp(&message.timestamp).map(|t| t.timestamp_millis()),
-            !metadata
-                && (!message.error_patterns.is_empty()
-                    || message.content_lower().contains("error")),
-            !message.tool_uses.is_empty(),
-            !message.files_referenced.is_empty()
-        ],
+        "UPDATE messages SET payload = ?2 WHERE id = ?1",
+        params![id, serde_json::to_string(message)?],
     )?;
     conn.execute("DELETE FROM passages WHERE message_id = ?1", [id])?;
-    write_passages(conn, id, session, message, metadata)
+    write_passages(conn, id, session_id, session, message, ordinal, metadata)
 }
 
 fn write_passages(
     conn: &Connection,
     id: i64,
+    session_id: i64,
     session: &Session,
     message: &Message,
+    ordinal: usize,
     metadata: bool,
 ) -> Result<()> {
     // Written directly rather than through an AFTER INSERT trigger: a trigger
@@ -2023,11 +2098,21 @@ fn write_passages(
         "INSERT INTO passages_fts(rowid, content, title, prompt, project, branch, tool)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
+    let mut candidate =
+        conn.prepare_cached("INSERT INTO candidates VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+    let timestamp = parse_any_timestamp(&message.timestamp).map(|t| t.timestamp_millis());
+    let errors = !metadata
+        && (!message.error_patterns.is_empty() || message.content_lower().contains("error"));
+    let tools = !message.tool_uses.is_empty();
+    let files = !message.files_referenced.is_empty();
     let mut insert = |[content, title, prompt, project, branch, tool]: [&str; 6]| {
         row.execute(params![id, content, title, prompt, project, branch, tool])?;
         let passage = conn.last_insert_rowid();
         fts.execute(params![
             passage, content, title, prompt, project, branch, tool
+        ])?;
+        candidate.execute(params![
+            passage, id, session_id, ordinal, timestamp, errors, tools, files
         ])?;
         Ok::<(), rusqlite::Error>(())
     };
@@ -2227,11 +2312,22 @@ impl SearchBackend for Bm25Backend {
         // the key itself does.
         let mut keys: Vec<&String> = selected.keys().collect();
         keys.sort();
-        let rank: HashMap<&str, usize> = keys
+        let selected_ranks: HashMap<KeyHash, usize> = keys
             .iter()
             .enumerate()
-            .map(|(i, k)| (k.as_str(), i))
+            .map(|(i, key)| (key_hash(selected[*key]), i))
             .collect();
+        // The selected sessions' ids in this snapshot of the index.
+        let mut rank: HashMap<i64, usize> = HashMap::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, key_hash FROM sessions")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(&key) = selected_ranks.get(&row.get::<_, KeyHash>(1)?) {
+                    rank.insert(row.get(0)?, key);
+                }
+            }
+        }
         // Apply filters before consuming ranked candidates. No fixed oversampling
         // limit: duplicates or a busy session must not starve later sessions.
         // Scoring and ordering happen here rather than in SQLite: joining every
@@ -2246,18 +2342,7 @@ impl SearchBackend for Bm25Backend {
         }
         let mut candidates = Vec::new();
         {
-            let mut stmt = tx.prepare(
-                "SELECT m.id, m.session_key, -bm25(passages_fts, 1.0, 3.0, 2.0, 0.5, 0.5, ?4),
-                        p.id, m.ordinal, m.timestamp
-                 FROM passages_fts
-                 JOIN passages p ON p.id = passages_fts.rowid
-                 JOIN messages m ON m.id = p.message_id
-                 WHERE passages_fts MATCH ?1
-                   AND (?2 IS NULL OR m.timestamp >= ?2 OR m.ordinal = 0)
-                   AND (?3 != 'errors' OR m.errors = 1)
-                   AND (?3 != 'tools' OR m.tools = 1)
-                   AND (?3 != 'files' OR m.files = 1)",
-            )?;
+            let mut stmt = tx.prepare(CANDIDATES_SQL)?;
             let mut rows = stmt.query(params![
                 query.broad,
                 cutoff,
@@ -2265,7 +2350,7 @@ impl SearchBackend for Bm25Backend {
                 TOOL_OUTPUT_WEIGHT
             ])?;
             while let Some(row) = rows.next()? {
-                let Some(&key) = row.get_ref(1)?.as_str().ok().and_then(|key| rank.get(key)) else {
+                let Some(&key) = rank.get(&row.get(1)?) else {
                     continue;
                 };
                 // Older indexes may date compressed titles by session start.
@@ -2511,6 +2596,30 @@ fn excerpts(conn: &Connection, expr: &str, ids: &[i64]) -> Result<HashMap<i64, S
 mod tests {
     use super::Progress;
     use std::time::{Duration, Instant};
+
+    /// `passages` and `messages` hold the full text. Ranking reads one row per
+    /// match, so touching either costs seconds when the index is not cached.
+    #[test]
+    fn ranking_never_reads_the_tables_that_hold_message_text() {
+        let index = super::Bm25Backend::open(None).unwrap();
+        let mut stmt = index
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::CANDIDATES_SQL))
+            .unwrap();
+        let steps: Vec<String> = stmt
+            .query_map(rusqlite::params!["word", None::<i64>, "all", 0.3], |r| {
+                r.get(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert!(steps[0].starts_with("SCAN passages_fts "), "{steps:?}");
+        assert!(
+            steps[1].starts_with("SEARCH candidates USING INTEGER PRIMARY KEY"),
+            "{steps:?}"
+        );
+    }
 
     #[test]
     fn a_writing_cursor_database_is_scanned_once_per_batch() {
