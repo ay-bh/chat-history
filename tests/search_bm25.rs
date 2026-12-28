@@ -1018,6 +1018,51 @@ fn empty_search_prunes_the_secondary_profile_without_touching_the_primary() {
 }
 
 #[test]
+fn a_secondary_profile_that_upgrades_first_still_empties_its_old_index() {
+    let tmp = TempDir::new().unwrap();
+    let second = tmp.path().join("alternate");
+    let run = |root: &std::path::Path| {
+        command(&tmp)
+            .env("CLAUDE_CONFIG_DIR", root)
+            .args(["search", "uniquecli"])
+            .assert()
+            .success();
+    };
+    cli_fixture(&tmp);
+    let other = second.join("projects/demo");
+    fs::create_dir_all(&other).unwrap();
+    write_messages(
+        &other.join("aaaaaaaa-2222-4333-8444-555555555555.jsonl"),
+        &["uniquecli"],
+    );
+    run(tmp.path());
+    run(&second);
+    let cache = tmp.path().join(".chat-history/cache");
+    let separate = fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("profile-"))
+        .unwrap()
+        .path();
+
+    // As an older release left it: no current index anywhere, so the second
+    // profile claims the shared directory and never opens its own again.
+    fs::remove_dir_all(&cache).unwrap();
+    fs::create_dir_all(&separate).unwrap();
+    let old = previous_generation_named(&separate, "search-v4.db");
+    let size = fs::metadata(&old).unwrap().len();
+    age(&old, 2);
+    run(&second);
+    assert!(cache.join(INDEX_FILENAME).exists());
+    assert!(!separate.join(INDEX_FILENAME).exists());
+    assert_eq!(fs::metadata(&old).unwrap().len(), size, "still in its week");
+
+    age(&old, 8);
+    run(&second);
+    assert!(fs::metadata(&old).unwrap().len() < 64 * 1024);
+}
+
+#[test]
 fn explicit_rebuild_prunes_mass_deletions_even_with_no_matches() {
     for keep in [false, true] {
         let tmp = TempDir::new().unwrap();
@@ -1729,9 +1774,9 @@ fn cache_commit_failure_does_not_discard_valid_results() {
     // Deterministically fail COMMIT after synchronization and retrieval succeed.
     conn.execute_batch(
         "CREATE TABLE commit_guard (
-        missing_key TEXT REFERENCES sessions(key) DEFERRABLE INITIALLY DEFERRED);
+        missing_id INTEGER REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED);
         CREATE TRIGGER fail_commit AFTER INSERT ON messages BEGIN
-          INSERT INTO commit_guard VALUES ('missing');
+          INSERT INTO commit_guard VALUES (-1);
         END;",
     )
     .unwrap();
@@ -1847,7 +1892,7 @@ fn previous_generation(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn previous_generation_named(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-    // The tables every release before v4 created.
+    // The tables every earlier generation created.
     filled_database(
         &dir.join(name),
         "sessions",
@@ -1881,14 +1926,19 @@ fn opening_the_index_empties_a_previous_generation_unused_for_a_week_in_place() 
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("index");
     fs::create_dir(&dir).unwrap();
-    let old: Vec<_> = ["search-v1.db", "search-v2.db", "search-v3.db"]
-        .into_iter()
-        .map(|name| previous_generation_named(&dir, name))
-        .collect();
+    let old: Vec<_> = [
+        "search-v1.db",
+        "search-v2.db",
+        "search-v3.db",
+        "search-v4.db",
+    ]
+    .into_iter()
+    .map(|name| previous_generation_named(&dir, name))
+    .collect();
     for path in &old {
         age(path, 8);
     }
-    assert_eq!(INDEX_FILENAME, "search-v4.db");
+    assert_eq!(INDEX_FILENAME, "search-v5.db");
     drop(Bm25Backend::open(Some(&dir)).unwrap());
     assert!(dir.join(INDEX_FILENAME).exists());
     for path in &old {
@@ -1905,7 +1955,12 @@ fn an_unrelated_database_under_an_old_index_name_is_left_alone() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("index");
     fs::create_dir(&dir).unwrap();
-    for name in ["search-v1.db", "search-v2.db", "search-v3.db"] {
+    for name in [
+        "search-v1.db",
+        "search-v2.db",
+        "search-v3.db",
+        "search-v4.db",
+    ] {
         // Sharing one table name with the index is not enough.
         let path = filled_database(&dir.join(name), "sessions", "");
         age(&path, 30);
@@ -2290,4 +2345,82 @@ fn fallback_seeds_the_secondary_profile_without_copying_the_primary() {
         "{stderr}"
     );
     assert!(!fallback.join(INDEX_FILENAME).exists());
+}
+
+/// Every passage has the row ranking reads, agreeing with its message, and
+/// there are no others. Returns how many there are.
+fn assert_candidates_match_passages(dir: &std::path::Path) -> i64 {
+    let conn = rusqlite::Connection::open(dir.join(INDEX_FILENAME)).unwrap();
+    let passages = count(&conn, "SELECT count(*) FROM passages");
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM candidates c
+             JOIN passages p ON p.id = c.id AND p.message_id = c.message_id
+             JOIN messages m ON m.id = c.message_id
+              AND m.session_id = c.session_id AND m.ordinal = c.ordinal"
+        ),
+        passages
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM candidates"), passages);
+    passages
+}
+
+#[test]
+fn ranking_rows_follow_passages_through_growth_rewrites_and_removal() {
+    let quiet = || std::thread::sleep(std::time::Duration::from_millis(2100));
+    let tmp = TempDir::new().unwrap();
+    let long = "gannet ".repeat(900);
+    let mut corpus = vec![
+        transcript(&tmp, "kept", &["first gannet", long.as_str()]),
+        transcript(&tmp, "removed", &["another gannet"]),
+    ];
+    let dir = tmp.path().join("index");
+    let mut index = Bm25Backend::open(Some(&dir)).unwrap();
+    index.sync(&corpus, false).unwrap();
+    let built = assert_candidates_match_passages(&dir);
+    assert!(built > 5, "the long message has several passages: {built}");
+
+    let file = std::path::PathBuf::from(&corpus[0].file);
+    write_messages(&file, &["first gannet", long.as_str(), "appended puffin"]);
+    quiet();
+    index.sync(&corpus, false).unwrap();
+    assert_eq!(assert_candidates_match_passages(&dir), built + 1);
+    assert_eq!(search(&mut index, &corpus, "puffin", 10).len(), 1);
+
+    corpus[0].summary = "A new title".into();
+    write_messages(&file, &["rewritten razorbill"]);
+    quiet();
+    index.sync(&corpus, false).unwrap();
+    assert_candidates_match_passages(&dir);
+    assert_eq!(search(&mut index, &corpus, "razorbill", 10).len(), 1);
+
+    let removed = corpus.pop().unwrap();
+    fs::remove_file(&removed.file).unwrap();
+    assert_eq!(index.sync(&corpus, false).unwrap().removed, 1);
+    assert_eq!(assert_candidates_match_passages(&dir), 2);
+}
+
+#[test]
+fn a_stored_session_record_stays_small_whatever_text_the_session_carries() {
+    let tmp = TempDir::new().unwrap();
+    let mut session = transcript(&tmp, "wordy", &["short message"]);
+    session.summary = format!("Longtitle {}", "summary words ".repeat(100));
+    session.first_prompt = "Longprompt words ".repeat(18);
+    let mut corpus = vec![session];
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let dir = tmp.path().join("index");
+    let mut index = Bm25Backend::open(Some(&dir)).unwrap();
+    index.sync(&corpus, false).unwrap();
+    let conn = rusqlite::Connection::open(dir.join(INDEX_FILENAME)).unwrap();
+    let record: String = conn
+        .query_row("SELECT fingerprint FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert!(record.len() < 300, "{} bytes: {record}", record.len());
+    // It still notices both an unchanged session and changed metadata.
+    assert_eq!(index.sync(&corpus, false).unwrap().unchanged, 1);
+    corpus[0].summary = "Renamed guillemot".into();
+    assert_eq!(index.sync(&corpus, false).unwrap().updated, 1);
+    assert_eq!(search(&mut index, &corpus, "guillemot", 10).len(), 1);
+    assert!(search(&mut index, &corpus, "longtitle", 10).is_empty());
 }
