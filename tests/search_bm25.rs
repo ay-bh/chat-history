@@ -1018,6 +1018,51 @@ fn empty_search_prunes_the_secondary_profile_without_touching_the_primary() {
 }
 
 #[test]
+fn a_secondary_profile_that_upgrades_first_still_empties_its_old_index() {
+    let tmp = TempDir::new().unwrap();
+    let second = tmp.path().join("alternate");
+    let run = |root: &std::path::Path| {
+        command(&tmp)
+            .env("CLAUDE_CONFIG_DIR", root)
+            .args(["search", "uniquecli"])
+            .assert()
+            .success();
+    };
+    cli_fixture(&tmp);
+    let other = second.join("projects/demo");
+    fs::create_dir_all(&other).unwrap();
+    write_messages(
+        &other.join("aaaaaaaa-2222-4333-8444-555555555555.jsonl"),
+        &["uniquecli"],
+    );
+    run(tmp.path());
+    run(&second);
+    let cache = tmp.path().join(".chat-history/cache");
+    let separate = fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("profile-"))
+        .unwrap()
+        .path();
+
+    // As an older release left it: no current index anywhere, so the second
+    // profile claims the shared directory and never opens its own again.
+    fs::remove_dir_all(&cache).unwrap();
+    fs::create_dir_all(&separate).unwrap();
+    let old = previous_generation_named(&separate, "search-v4.db");
+    let size = fs::metadata(&old).unwrap().len();
+    age(&old, 2);
+    run(&second);
+    assert!(cache.join(INDEX_FILENAME).exists());
+    assert!(!separate.join(INDEX_FILENAME).exists());
+    assert_eq!(fs::metadata(&old).unwrap().len(), size, "still in its week");
+
+    age(&old, 8);
+    run(&second);
+    assert!(fs::metadata(&old).unwrap().len() < 64 * 1024);
+}
+
+#[test]
 fn explicit_rebuild_prunes_mass_deletions_even_with_no_matches() {
     for keep in [false, true] {
         let tmp = TempDir::new().unwrap();

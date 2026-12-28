@@ -560,6 +560,11 @@ pub fn search_corpus(
         }
         return Ok(Vec::new());
     }
+    if dir != separate {
+        // After an upgrade this profile may be the first to claim the shared
+        // directory, and then it never opens its own one again.
+        reclaim_previous_generations(&separate);
+    }
     let mut reset_done = false;
     for attempt in 0..CACHE_MISMATCH_ATTEMPTS {
         let mut backend = match Bm25Backend::open(Some(dir)) {
